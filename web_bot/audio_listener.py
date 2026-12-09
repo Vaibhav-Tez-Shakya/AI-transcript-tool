@@ -624,10 +624,13 @@ class DualAudioListener:
         foreign_words = {"muy", "bueno", "buena", "gracias", "hola", "cosa", "porque", "alo",
                          "evet", "hayir", "obrigado", "entonces", "vamos",
                          "palabras", "seducir", "embarcado", "cargar", "cancelaran", "seis", "ayaya",
-                         "benim", "babam", "niye",
+                         "verdad", "custamos", "consegue", "cantora", "til",
+                         "todo", "nunca", "cuando", "toca", "otras", "cosas", "saludado", "vaya", "usar", "pongo", "quede",
+                         "oui", "cest",
+                         "benim", "babam", "niye", "mutlaka", "siz",
                          # Indonesian / Malay (avoid words that Hinglish also uses, like "ya", "sudah", "sama")
                          "yang", "saya", "kamu", "tidak", "bahasa", "untuk", "dengan", "kalau", "tunggu", "juga",
-                         "karena", "kenapa", "sayur"}
+                         "karena", "kenapa", "sayur", "haga", "perlu", "nggak", "tahu", "buat", "dialah", "bukan", "ketara", "sisi"}
         if any(w in foreign_words for w in re.findall(r"[a-z]+", text.lower())):
             return ""
 
@@ -720,6 +723,9 @@ class DualAudioListener:
             flags=re.IGNORECASE
         )
         clean = re.sub(r"\bkrush\b", "Cruz", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\bcruze\b", "Cruz", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\baskhar\b", "AskCruz", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\bstail(?:a|e)?m(?:i|ai)ded\b", "tell me what", clean, flags=re.IGNORECASE)
         clean = re.sub(
             r"^\s*ek\s+ro[zj](?:\s*[.,?!]|\s+(?:tell|what|who|how|why|when|where|summarize|kya|kaun|batao)\b|$)",
             lambda m: "Hey Cruz" + m.group(0)[len(re.match(r"^\s*ek\s+ro[zj]", m.group(0), re.I).group(0)):],
@@ -906,8 +912,12 @@ class DualAudioListener:
                 if not alts:
                     return {"text": "", "conf": None, "detected": ""}
                 transcript = alts[0].get("transcript", "").strip()
-                # Deepgram docs name the detected-language field "languages" (a list).
+                # Deepgram docs name the detected-language field "languages" (a list); nova-3 multi may also populate per-word "language".
                 detected_list = channels[0].get("languages") or payload.get("results", {}).get("languages") or []
+                if not detected_list:
+                    detected_list = list(dict.fromkeys(
+                        w.get("language") for w in (alts[0].get("words") or []) if w.get("language")
+                    ))
                 detected = ",".join(str(x) for x in detected_list) if isinstance(detected_list, list) else str(detected_list)
                 return {"text": transcript, "conf": alts[0].get("confidence"), "detected": detected}
 
@@ -932,14 +942,23 @@ class DualAudioListener:
             primary_q = lang_queries[0]
             primary = outcomes.get(primary_q)
             hi_q = lang_queries[1] if len(lang_queries) > 1 else None
+            def _is_foreign_detected(det: str) -> bool:
+                if not det:
+                    return False
+                langs = [x.strip().lower().split("-")[0] for x in det.split(",") if x.strip()]
+                return bool(langs) and all(l not in ("en", "hi") for l in langs)
+
             chosen, chosen_q = None, primary_q
-            if isinstance(primary, dict) and primary["text"] and not _has_foreign_script(primary["text"]):
+            primary_foreign = isinstance(primary, dict) and primary["text"] and (
+                _has_foreign_script(primary["text"]) or _is_foreign_detected(primary.get("detected", ""))
+            )
+            if isinstance(primary, dict) and primary["text"] and not primary_foreign:
                 chosen = primary
             elif isinstance(primary, dict) and primary["text"]:
                 hi_res = outcomes.get(hi_q) if hi_q else None
                 if isinstance(hi_res, dict) and hi_res["text"] and not _has_foreign_script(hi_res["text"]):
                     chosen, chosen_q = hi_res, hi_q
-                    logger.info(f"[STT Deepgram] multi returned foreign script '{primary['text']}'; using Hindi-mode result '{hi_res['text']}'")
+                    logger.info(f"[STT Deepgram] multi returned foreign '{primary['text']}' [{primary.get('detected', '')}]; using Hindi-mode result '{hi_res['text']}'")
                 else:
                     chosen = primary  # foreign script: the language filter drops it and logs it
             elif isinstance(primary, Exception) and hi_q:
@@ -1185,8 +1204,13 @@ class DualAudioListener:
                             mic_norm = " ".join(mic_tok)
                             is_bleed = bool(mic_norm) and any(mic_norm in t for t in lb_norm_texts)
                         if is_bleed:
-                            logger.info(f"Discarded Room Mic acoustic bleed of remote attendee speech: '{clean}'")
-                            continue
+                            has_wake = bool(re.search(r"\b(?:cruz|kruz|cruise)\b", clean, re.IGNORECASE))
+                            lb_has_wake = any(re.search(r"\b(?:cruz|kruz|cruise)\b", t, re.IGNORECASE) for t in lb_norm_texts)
+                            if has_wake and not lb_has_wake:
+                                logger.info(f"Kept Room Mic line because it captured wake word missed by Loopback: '{clean}'")
+                            else:
+                                logger.info(f"Discarded Room Mic acoustic bleed of remote attendee speech: '{clean}'")
+                                continue
                         self._recent_mic_texts.append((onset_epoch, clean.lower()))
                 else:
                     with self._mic_lock:

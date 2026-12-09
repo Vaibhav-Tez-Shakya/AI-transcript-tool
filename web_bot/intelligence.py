@@ -605,8 +605,8 @@ def answer_question(
             cfg = types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.2,
-                # Higher limit: newer Gemini models use part of this budget for internal thinking before writing the answer.
-                max_output_tokens=600,
+                max_output_tokens=200,
+                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
             resp = gemini.models.generate_content(model=GEMINI_QA_MODEL, contents=user_prompt, config=cfg)
@@ -618,9 +618,9 @@ def answer_question(
                 logger.info("[Intelligence] Gemini returned an empty answer. Trying Groq.")
         except Exception as e:
             err_s = str(e)
-            if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
+            if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
                 _gemini_qa_cooldown_until = time.time() + 60.0
-                logger.warning("Gemini Q&A quota/429 hit; cooling down 60s and falling back to Groq.")
+                logger.warning("Gemini Q&A 429/503 hit; cooling down 60s and falling back to Groq.")
             else:
                 logger.warning(f"Gemini Q&A error: {e}")
 

@@ -981,6 +981,9 @@ def _has_question_or_command_intent(text: str) -> bool:
         "kya", "kaun", "kaise", "kaisa", "kaisi", "kab", "kahan", "kitne", "kitna", "kyun",
         "batao", "bataiye", "samjhao", "bolo", "sunao"
     }
+    # Ignore 1st-person declarative phrases ("I will tell you", "let me tell") that are not commands to Cruz
+    if re.search(r"\b(?:i\s+will\s+tell|i['’]?ll\s+tell|let\s+me\s+tell|tell\s+(?:him|her|them))\b", low):
+        return False
     if any(w in universal_intent_words for w in words):
         return True
 
@@ -1669,14 +1672,18 @@ def main():
         is_explicit = _is_explicit_bot_query(text, onset, cooldown_until=last_bot_reply_end[0])
         # Continuation must be within wake window AND express genuine question/command intent (never ambient noise or random fragments)
         # Follow-up only from the person who asked the last question, inside the window (other people's side remarks are ignored).
-        is_continuation = (now_t < wake_active_until[0] and spk == wake_speaker[0]
+        host_aliases = {"Room Mic", "Default Microphone", "Microphone"}
+        if HOST_MIC_NAME:
+            host_aliases.add(HOST_MIC_NAME)
+        same_wake_spk = (spk == wake_speaker[0]) or (spk in host_aliases and wake_speaker[0] in host_aliases)
+        is_continuation = (now_t < wake_active_until[0] and same_wake_spk
                            and _has_question_or_command_intent(text) and len(text.strip().split()) >= 2
                            and not any(bad in text.lower().split() for bad in ("idiot", "stupid", "pagal", "crazy")))
         queued_text = text
         # Completing a held half-question: always stitch pending_text for the same speaker (even if the
         # completing chunk also has a question word), unless it's a fresh explicit wake.
         if (not is_explicit and pending_preamble[0] and now_t < wake_active_until[0]
-                and spk == wake_speaker[0] and len(text.strip().split()) >= 1):
+                and same_wake_spk and len(text.strip().split()) >= 1):
             is_continuation = True
             queued_text = f"{pending_text[0]} {text}".strip()
             pending_preamble[0] = False
@@ -1702,6 +1709,9 @@ def main():
                 wake_active_until[0] = now_t + (12.0 if bare else 10.0)
                 wake_speaker[0] = spk
                 pending_preamble[0] = False
+            elif is_continuation:
+                # Keep the follow-up window alive while the current follow-up is being answered
+                wake_active_until[0] = max(wake_active_until[0], now_t + 10.0)
 
     def resolve_speaker(at_epoch=None, end_epoch=None):
         if bot_ref[0]:

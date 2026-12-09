@@ -92,8 +92,9 @@ class VoiceEngine:
                                 async for chunk in communicate.stream():
                                     if chunk["type"] == "audio":
                                         mp3_bytes.extend(chunk["data"])
-                            # Fast failover: if primary voice is congested (>3.2s), immediately try ultra-fast fallback neural voice (1.4s)
-                            voice_timeout = 3.2 if v == self.voice else 2.2
+                            # Scale timeout for longer multi-sentence replies so Edge-TTS stays on the natural neural voice
+                            primary_to = 6.0 if len(clean_text) > 180 else 4.0
+                            voice_timeout = primary_to if v == self.voice else 3.5
                             await asyncio.wait_for(_stream(), timeout=voice_timeout)
                             if mp3_bytes:
                                 return bytes(mp3_bytes)
