@@ -1,0 +1,29 @@
+{
+  "bot_name": "Cruz Scribe",
+  "wake_word": "cruz scribe",
+  "who_can_ask": "host_and_cohost",
+  "rate_limit": {
+    "per_person_per_minute": 3,
+    "per_meeting_per_minute": 10
+  },
+  "latency_target_seconds": 3,
+  "transcript_retention_days": null,
+  "past_meeting_access": "participants_plus_host_approval",
+  "askcruz_path": "C_transcript_only",
+  "speech_to_text": {
+    "engine": "faster-whisper",
+    "model": "base"
+  },
+  "text_to_speech": {
+    "engine": "windows_builtin"
+  },
+  "llm": {
+    "engine": "ollama",
+    "model": "gemma2:2b"
+  },
+  "data_dir": "data",
+  "bridge_port": 9876,
+  "consent_announcement_approved": true,
+  "answer_with_llm": true,
+  "consent_announcement_text": "Cruz Scribe is recording and transcribing this meeting. Ask me by name if you have a question."
+}

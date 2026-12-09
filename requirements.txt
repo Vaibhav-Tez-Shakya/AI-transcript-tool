@@ -1,0 +1,2 @@
+# Phase 1 dependencies. Later phases add speech, audio, and Zoom packages.
+pytest
