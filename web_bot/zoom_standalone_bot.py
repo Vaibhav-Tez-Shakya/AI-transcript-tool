@@ -1568,6 +1568,39 @@ def main():
                     try:
                         import transcript_store as _ts
                         search_lines = _ts.search_context(search_terms, meeting_id=cruz_sheets.db_meeting_id)
+                        # Time-range query support: "last N minutes", "first N minutes", "between X and Y minutes", "X se Y minute"
+                        q_low_tr = final_query.lower()
+                        elapsed_now = max(0.0, time.time() - getattr(cruz_sheets, "meeting_start_epoch", time.time()))
+                        tr_start, tr_end = None, None
+                        m_bet = re.search(r"\b(?:between|from)\s+(\d+(?:\.\d+)?)\s+(?:and|to)\s+(\d+(?:\.\d+)?)\s+min", q_low_tr) or re.search(r"\b(\d+(?:\.\d+)?)\s+se\s+(\d+(?:\.\d+)?)\s+min", q_low_tr)
+                        m_last = re.search(r"\b(?:last|past|previous|pichhle|pichle)\s+(\d+(?:\.\d+)?)\s+min", q_low_tr)
+                        m_first = re.search(r"\b(?:first|initial|starting|shuru\s+ke)\s+(\d+(?:\.\d+)?)\s+min", q_low_tr)
+                        if m_bet:
+                            tr_start, tr_end = float(m_bet.group(1)) * 60.0, float(m_bet.group(2)) * 60.0
+                        elif m_last:
+                            tr_end = elapsed_now
+                            tr_start = max(0.0, elapsed_now - float(m_last.group(1)) * 60.0)
+                        elif m_first:
+                            tr_start, tr_end = 0.0, float(m_first.group(1)) * 60.0
+                        if tr_start is not None and tr_end is not None and cruz_sheets.db_meeting_id is not None:
+                            tr_lines = _ts.search_time_range(cruz_sheets.db_meeting_id, tr_start, tr_end)
+                            for tl in tr_lines:
+                                if tl not in search_lines:
+                                    search_lines.append(tl)
+                        # Past-meeting query support (strictly when explicitly asked, with participant/host access check)
+                        if re.search(r"\b(?:last|previous|earlier|yesterday(?:'s)?|pichli|pichhli|kal\s+ki)\s+meeting\b", q_low_tr):
+                            _h_aliases = {"Room Mic", "Default Microphone", "Microphone"}
+                            if HOST_MIC_NAME:
+                                _h_aliases.add(HOST_MIC_NAME)
+                            pm_lines = _ts.search_past_meetings(
+                                search_terms,
+                                current_meeting_id=cruz_sheets.db_meeting_id,
+                                asker_name=turn_speaker,
+                                is_host=(turn_speaker in _h_aliases),
+                            )
+                            for pl in pm_lines:
+                                if pl not in search_lines:
+                                    search_lines.append(pl)
                     except Exception as e:
                         logger.warning(f"[QA Search] Transcript search failed: {e}")
                         search_lines = []

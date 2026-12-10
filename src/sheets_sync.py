@@ -11,6 +11,7 @@ Tokens are stored encrypted with Windows (DPAPI), like the Zoom tokens.
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import time
@@ -98,11 +99,17 @@ def sign_in(client_id, client_secret):
     return tokens
 
 
+_ENV_TOKEN_CACHE = {}
+
+
 def save_tokens(tokens):
     TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = dict(tokens)
     record["expires_at"] = int(time.time()) + int(tokens.get("expires_in", 3600))
-    TOKEN_FILE.write_bytes(protect(json.dumps(record).encode("utf-8")))
+    try:
+        TOKEN_FILE.write_bytes(protect(json.dumps(record).encode("utf-8")))
+    except Exception:
+        pass  # Non-Windows / DPAPI unavailable: keep in-memory cache via _ENV_TOKEN_CACHE
 
 
 class GoogleAuthExpiredError(Exception):
@@ -110,19 +117,38 @@ class GoogleAuthExpiredError(Exception):
 
 
 def access_token(client_id, client_secret):
-    """Returns a valid access token, refreshing it when it's close to expiring."""
-    if not TOKEN_FILE.exists():
-        raise GoogleAuthExpiredError("No Google token found. Run with --auth to sign in.")
-    try:
-        saved = json.loads(unprotect(TOKEN_FILE.read_bytes()).decode("utf-8"))
-    except Exception as e:
-        raise GoogleAuthExpiredError(f"Corrupt token file: {e}")
+    """Returns a valid access token, refreshing it when it's close to expiring.
+    Supports local DPAPI token file and portable GOOGLE_REFRESH_TOKEN env fallback."""
+    saved = None
+    if TOKEN_FILE.exists():
+        try:
+            saved = json.loads(unprotect(TOKEN_FILE.read_bytes()).decode("utf-8"))
+        except Exception:
+            saved = None
+
+    if saved is None:
+        env_refresh = os.getenv("GOOGLE_REFRESH_TOKEN", "").strip()
+        if not env_refresh:
+            try:
+                env_refresh = (read_env() or {}).get("GOOGLE_REFRESH_TOKEN", "").strip()
+            except Exception:
+                env_refresh = ""
+        if env_refresh:
+            if _ENV_TOKEN_CACHE.get("refresh_token") == env_refresh and _ENV_TOKEN_CACHE.get("expires_at", 0) - time.time() >= 60:
+                return _ENV_TOKEN_CACHE["access_token"]
+            saved = {"refresh_token": env_refresh, "expires_at": 0}
+        elif not TOKEN_FILE.exists():
+            raise GoogleAuthExpiredError("No Google token found. Run with --auth to sign in or set GOOGLE_REFRESH_TOKEN.")
+        else:
+            raise GoogleAuthExpiredError("Corrupt or non-portable token file. Run with --auth or set GOOGLE_REFRESH_TOKEN.")
 
     if saved.get("expires_at", 0) - time.time() < 60:
         try:
             fresh = _token_request({"grant_type": "refresh_token", "refresh_token": saved["refresh_token"]},
                                    client_id, client_secret)
             fresh.setdefault("refresh_token", saved["refresh_token"])
+            fresh["expires_at"] = int(time.time()) + int(fresh.get("expires_in", 3600))
+            _ENV_TOKEN_CACHE.update(fresh)
             save_tokens(fresh)
             saved = fresh
         except urllib.error.HTTPError as err:

@@ -1,12 +1,13 @@
 """SQLite store for meetings and their transcript segments."""
 
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT / "data" / "cruzscribe.db"
+DB_PATH = Path(os.getenv("CRUZ_DB_PATH") or (ROOT / "data" / "cruzscribe.db"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meetings (
@@ -51,7 +52,8 @@ END;
 """
 
 
-def connect(db_path=DB_PATH):
+def connect(db_path=None):
+    db_path = Path(db_path) if db_path else Path(os.getenv("CRUZ_DB_PATH") or DB_PATH)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -133,3 +135,78 @@ def get_transcript(conn, meeting_id):
         (meeting_id,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def search_time_range(meeting_id, start_sec, end_sec, limit=40):
+    """Returns formatted transcript lines within [start_sec, end_sec] for a meeting."""
+    if meeting_id is None:
+        return []
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT start_sec, speaker, text FROM segments "
+            "WHERE meeting_id = ? AND start_sec >= ? AND start_sec <= ? "
+            "ORDER BY start_sec LIMIT ?",
+            (meeting_id, float(start_sec), float(end_sec), int(limit)),
+        ).fetchall()
+        return [
+            f"[{int(r['start_sec'] // 60)}m{int(r['start_sec'] % 60):02d}s into meeting] {r['speaker'] or 'Attendee'}: {r['text']}"
+            for r in rows
+        ]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def search_past_meetings(terms, current_meeting_id=None, asker_name=None, is_host=False, max_matches=15):
+    """Searches past meetings (excluding current_meeting_id) that the asker participated in (or any if is_host)."""
+    if not is_host and not asker_name:
+        return []
+    conn = connect()
+    try:
+        if is_host:
+            allowed_rows = conn.execute(
+                "SELECT id, title, started_at FROM meetings WHERE (? IS NULL OR id != ?) ORDER BY id DESC LIMIT 10",
+                (current_meeting_id, current_meeting_id),
+            ).fetchall()
+        else:
+            allowed_rows = conn.execute(
+                "SELECT DISTINCT m.id, m.title, m.started_at FROM meetings m "
+                "JOIN participants p ON p.meeting_id = m.id "
+                "WHERE (? IS NULL OR m.id != ?) AND LOWER(p.name) LIKE ? "
+                "ORDER BY m.id DESC LIMIT 10",
+                (current_meeting_id, current_meeting_id, f"%{asker_name.strip().lower()}%"),
+            ).fetchall()
+        if not allowed_rows:
+            return []
+        allowed_ids = [r["id"] for r in allowed_rows]
+        id_placeholders = ",".join("?" * len(allowed_ids))
+        words = []
+        for t in terms or []:
+            w = re.sub(r"[^\w]", "", t or "")
+            if len(w) >= 3 and w.lower() not in [x.lower() for x in words]:
+                words.append(w)
+        if words:
+            match = " OR ".join(f'"{w}"' for w in words)
+            rows = conn.execute(
+                f"SELECT s.speaker, s.text, m.started_at FROM segments_fts f "
+                f"JOIN segments s ON s.id = f.rowid JOIN meetings m ON m.id = s.meeting_id "
+                f"WHERE segments_fts MATCH ? AND s.meeting_id IN ({id_placeholders}) "
+                f"ORDER BY s.meeting_id DESC, f.rank LIMIT ?",
+                (match, *allowed_ids, max_matches),
+            ).fetchall()
+        else:
+            latest_id = allowed_ids[0]
+            rows = conn.execute(
+                "SELECT s.speaker, s.text, m.started_at FROM segments s "
+                "JOIN meetings m ON m.id = s.meeting_id "
+                "WHERE s.meeting_id = ? ORDER BY s.start_sec DESC LIMIT ?",
+                (latest_id, max_matches),
+            ).fetchall()
+            rows = list(reversed(rows))
+        return [f"[Past Meeting {r['started_at'][:10]}] {r['speaker'] or 'Attendee'}: {r['text']}" for r in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
