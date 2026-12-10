@@ -479,7 +479,8 @@ class ZoomStandaloneBot:
         try:
             with sync_playwright() as p:
                 self.playwright = p
-                logger.info("Launching Zoom Web Client...")
+                zoom_headless = os.getenv("ZOOM_HEADLESS", "true").strip().lower() in ("1", "true", "yes", "on")
+                logger.info(f"Launching Zoom Web Client (headless={zoom_headless})...")
 
                 chrome_args = [
                     "--disable-blink-features=AutomationControlled",
@@ -493,7 +494,7 @@ class ZoomStandaloneBot:
                     chrome_args.append(f"--use-file-for-fake-audio-capture={SILENCE_WAV}")
 
                 self.browser = p.chromium.launch(
-                    headless=False,
+                    headless=zoom_headless,
                     ignore_default_args=["--enable-automation"],
                     args=chrome_args
                 )
@@ -992,6 +993,9 @@ def _has_question_or_command_intent(text: str) -> bool:
         "can", "could", "would", "will", "should", "is", "are", "do", "does", "did", "have", "has"
     }
     if words[0] in leading_aux_words and len(words) >= 3:
+        # "are" at start of Hinglish sentences is usually Hindi "अरे" ("are usane...", "are bhai..."), not English "Are you..."
+        if words[0] == "are" and words[1] not in ("you", "we", "they", "there", "these", "those", "all", "any", "the", "participants"):
+            return False
         return True
 
     return False

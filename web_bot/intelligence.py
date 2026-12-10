@@ -607,7 +607,7 @@ def answer_question(
             cfg = types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.2,
-                max_output_tokens=200,
+                max_output_tokens=300,
                 thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )

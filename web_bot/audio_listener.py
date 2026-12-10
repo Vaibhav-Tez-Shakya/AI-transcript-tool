@@ -626,14 +626,14 @@ class DualAudioListener:
                          "palabras", "seducir", "embarcado", "cargar", "cancelaran", "seis", "ayaya",
                          "verdad", "custamos", "consegue", "cantora", "til",
                          "todo", "nunca", "cuando", "toca", "otras", "cosas", "saludado", "vaya", "usar", "pongo", "quede",
-                         "claro", "recordarle", "donde", "vos", "segues", "instalar", "aque",
+                         "claro", "recordarle", "donde", "vos", "segues", "instalar", "aque", "parecen", "venir",
                          "oui", "cest",
                          "benim", "babam", "niye", "mutlaka", "siz", "bulduk",
                          "echt", "lampe", "salazar", "haben", "termina", "dez", "cena",
                          # Indonesian / Malay (avoid words that Hinglish also uses, like "ya", "sudah", "sama")
                          "yang", "saya", "kamu", "tidak", "bahasa", "untuk", "dengan", "kalau", "tunggu", "juga",
                          "karena", "kenapa", "sayur", "haga", "perlu", "nggak", "tahu", "buat", "dialah", "bukan", "ketara", "sisi",
-                         "kurang", "dudukan"}
+                         "kurang", "dudukan", "tumpung", "ibu", "guru"}
         if any(w in foreign_words for w in re.findall(r"[a-z]+", text.lower())):
             return ""
 
