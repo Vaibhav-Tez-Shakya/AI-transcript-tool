@@ -78,9 +78,10 @@ class VoiceEngine:
         def _worker():
             try:
                 async def _gen():
-                    voices_to_try = [self.voice]
+                    # Retry primary voice once before switching to another neural voice to keep voice consistent
+                    voices_to_try = [self.voice, self.voice]
                     for fallback in ["en-US-AvaMultilingualNeural", "en-US-AriaNeural", "en-US-JennyNeural"]:
-                        if fallback not in voices_to_try:
+                        if fallback != self.voice and fallback not in voices_to_try:
                             voices_to_try.append(fallback)
 
                     last_err = None
@@ -111,7 +112,8 @@ class VoiceEngine:
 
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
-        t.join(timeout=6.0)
+        outer_timeout = 12.0 if len(clean_text) > 180 else 8.0
+        t.join(timeout=outer_timeout)
 
         mp3_bytes = result_holder[0]
         if not mp3_bytes:

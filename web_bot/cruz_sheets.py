@@ -122,13 +122,21 @@ class GoogleSheetSync:
                     except Exception as e:
                         logger.error(f"Error buffering transcript/participants: {e}")
 
-            if self._dirty and self.sync_engine and self.conn and (time.time() - self.last_sheet_sync >= 1.2):
+            if self._dirty and self.sync_engine and self.conn and (time.time() - self.last_sheet_sync >= 3.0):
                 try:
                     with self.db_lock:
                         extra = self._drain_remaining_items()
                         if extra:
                             self._write_items_locked(extra)
-                        self.sync_engine.sync(self.conn)
+                        try:
+                            self.sync_engine.sync(self.conn)
+                        except Exception as first_err:
+                            first_s = str(first_err).lower()
+                            if any(k in first_s for k in ("10054", "remotedisconnected", "remote end closed", "connectionreset", "brokenpipe", "ssleof", "timed out")):
+                                time.sleep(0.4)
+                                self.sync_engine.sync(self.conn)
+                            else:
+                                raise
                     self.last_sheet_sync = time.time()
                     self._dirty = False
                 except Exception as err:
