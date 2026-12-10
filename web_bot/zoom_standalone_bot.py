@@ -1586,11 +1586,12 @@ def main():
                             continue
                         # Do not interrupt the meeting asking for clarification on ambiguous/garbled murmurs
                         low_ans = answer.lower()
+                        extra_vague = ("specific topic", "referring to", "phrase mean", "in this context", "clarify what")
                         is_vague_clarification = any(cl in low_ans for cl in (
                             "could you clarify", "didn't quite catch", "wasn't a clear question",
-                            "specific topic", "referring to",
+                            *extra_vague,
                         ))
-                        if is_vague_clarification and (not _is_explicit_bot_query(final_query) or any(cl in low_ans for cl in ("specific topic", "referring to"))):
+                        if is_vague_clarification and (not _is_explicit_bot_query(final_query) or any(cl in low_ans for cl in extra_vague)):
                             logger.info(f"[QA Engine] Suppressing clarification request for ambiguous query '{final_query}': '{answer}'")
                             continue
 
@@ -1655,6 +1656,19 @@ def main():
         onset = record.get("onset_epoch", time.time())
         spk = record["speaker"]
         now_t = time.time()
+
+        # Host-only voice command to gracefully leave the meeting
+        host_aliases = {"Room Mic", "Default Microphone", "Microphone"}
+        if HOST_MIC_NAME:
+            host_aliases.add(HOST_MIC_NAME)
+        if spk in host_aliases and re.search(r"\b(?:cruz|cruz\s+scribe)\b.*\b(?:leave|exit|disconnect|end)\s+(?:the\s+)?meeting\b", text, re.IGNORECASE):
+            logger.info(f"[Voice Leave] Host {spk} requested graceful disconnect: '{text}'")
+            stop_playback_event.set()
+            if bot_ref[0]:
+                bot_ref[0].stop_pcm_in_meeting()
+                bot_ref[0].stop()
+            voice_engine.stop_local()
+            return
 
         # Instant Emergency Stop Trigger: Interrupt immediately if stop command is detected
         if STOP_COMMAND_PATTERN.search(text):

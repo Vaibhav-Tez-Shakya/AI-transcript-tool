@@ -626,12 +626,14 @@ class DualAudioListener:
                          "palabras", "seducir", "embarcado", "cargar", "cancelaran", "seis", "ayaya",
                          "verdad", "custamos", "consegue", "cantora", "til",
                          "todo", "nunca", "cuando", "toca", "otras", "cosas", "saludado", "vaya", "usar", "pongo", "quede",
+                         "claro", "recordarle", "donde", "vos", "segues", "instalar", "aque",
                          "oui", "cest",
                          "benim", "babam", "niye", "mutlaka", "siz", "bulduk",
                          "echt", "lampe", "salazar", "haben", "termina", "dez", "cena",
                          # Indonesian / Malay (avoid words that Hinglish also uses, like "ya", "sudah", "sama")
                          "yang", "saya", "kamu", "tidak", "bahasa", "untuk", "dengan", "kalau", "tunggu", "juga",
-                         "karena", "kenapa", "sayur", "haga", "perlu", "nggak", "tahu", "buat", "dialah", "bukan", "ketara", "sisi"}
+                         "karena", "kenapa", "sayur", "haga", "perlu", "nggak", "tahu", "buat", "dialah", "bukan", "ketara", "sisi",
+                         "kurang", "dudukan"}
         if any(w in foreign_words for w in re.findall(r"[a-z]+", text.lower())):
             return ""
 
@@ -723,8 +725,12 @@ class DualAudioListener:
             clean,
             flags=re.IGNORECASE
         )
-        clean = re.sub(r"\bkrush\b", "Cruz", clean, flags=re.IGNORECASE)
-        clean = re.sub(r"\bcruze\b", "Cruz", clean, flags=re.IGNORECASE)
+        clean = re.sub(
+            r"\b(?:krush|krishi|cruze|kruze|kruz|krooz|crooz|croos|kruse|crus)\b",
+            "Cruz",
+            clean,
+            flags=re.IGNORECASE,
+        )
         clean = re.sub(r"\baskhar\b", "AskCruz", clean, flags=re.IGNORECASE)
         clean = re.sub(r"\bstail(?:a|e)?m(?:i|ai)ded\b", "tell me what", clean, flags=re.IGNORECASE)
         clean = re.sub(
@@ -961,7 +967,8 @@ class DualAudioListener:
                     chosen, chosen_q = hi_res, hi_q
                     logger.info(f"[STT Deepgram] multi returned foreign '{primary['text']}' [{primary.get('detected', '')}]; using Hindi-mode result '{hi_res['text']}'")
                 else:
-                    chosen = primary  # foreign script: the language filter drops it and logs it
+                    logger.info(f"[STT Deepgram] multi returned foreign '{primary['text']}' [{primary.get('detected', '')}] and hi-mode was empty; dropping.")
+                    return "", True
             elif isinstance(primary, Exception) and hi_q:
                 hi_res = outcomes.get(hi_q)
                 if isinstance(hi_res, dict) and hi_res["text"]:

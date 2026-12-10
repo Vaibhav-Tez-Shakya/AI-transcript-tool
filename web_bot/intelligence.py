@@ -602,6 +602,7 @@ def answer_question(
     if gemini and time.time() >= _gemini_qa_cooldown_until:
         t_gem = time.perf_counter()
         try:
+            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
             from google.genai import types
             cfg = types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -610,18 +611,30 @@ def answer_question(
                 thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
-            resp = gemini.models.generate_content(model=GEMINI_QA_MODEL, contents=user_prompt, config=cfg)
+            _gem_ex = ThreadPoolExecutor(max_workers=1)
+            try:
+                resp = _gem_ex.submit(
+                    gemini.models.generate_content,
+                    model=GEMINI_QA_MODEL,
+                    contents=user_prompt,
+                    config=cfg,
+                ).result(timeout=5.0)
+            finally:
+                _gem_ex.shutdown(wait=False)
             if resp and resp.text:
                 cleaned = _clean_apology_prefixes(resp.text.replace("*", "").replace("#", "").strip())
                 if cleaned:
                     logger.info(f"Gemini ({GEMINI_QA_MODEL}) answered in {time.perf_counter() - t_gem:.2f}s.")
                     return cleaned
                 logger.info("[Intelligence] Gemini returned an empty answer. Trying Groq.")
+        except FuturesTimeoutError:
+            _gemini_qa_cooldown_until = time.time() + 60.0
+            logger.warning("Gemini Q&A timed out (>5.0s); cooling down 60s and falling back to Groq.")
         except Exception as e:
             err_s = str(e)
-            if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+            if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED")):
                 _gemini_qa_cooldown_until = time.time() + 60.0
-                logger.warning("Gemini Q&A 429/503 hit; cooling down 60s and falling back to Groq.")
+                logger.warning("Gemini Q&A 429/503/504 hit; cooling down 60s and falling back to Groq.")
             else:
                 logger.warning(f"Gemini Q&A error: {e}")
 
