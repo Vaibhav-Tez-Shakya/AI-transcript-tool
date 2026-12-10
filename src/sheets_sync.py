@@ -32,8 +32,8 @@ SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 REDIRECT_URI = "http://127.0.0.1:8766/callback"
 TOKEN_FILE = ROOT / "data" / "google_tokens.bin"
-HEADERS = ["Meeting ID", "Title", "Start (local)", "End (local)", "Participants", "Transcript"]
-LAST_COLUMN = "F"
+HEADERS = ["Meeting ID", "Title", "Start (local)", "End (local)", "Participants", "Transcript", "MOM / Action Items"]
+LAST_COLUMN = "G"
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sheet_meeting_rows (
@@ -183,17 +183,17 @@ _FORMATTED_TABS = set()
 
 
 def format_day_tab(token, sheet_id, tab_id):
-    """Compact 21px clipped layout matching 2026-11-10: frozen bold header, CLIP/MIDDLE, 130px A-F."""
-    widths = [130, 130, 130, 130, 130, 130]
+    """Compact 21px clipped layout matching 2026-11-10: frozen bold header, CLIP/MIDDLE, 130px A-G."""
+    widths = [130, 130, 130, 130, 130, 130, 130]
     requests = [
         {"updateSheetProperties": {"properties": {"sheetId": tab_id, "gridProperties": {"frozenRowCount": 1}},
                                    "fields": "gridProperties.frozenRowCount"}},
-        {"repeatCell": {"range": {"sheetId": tab_id, "startColumnIndex": 0, "endColumnIndex": 6},
+        {"repeatCell": {"range": {"sheetId": tab_id, "startColumnIndex": 0, "endColumnIndex": 7},
                         "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP", "verticalAlignment": "MIDDLE",
                                                        "textFormat": {"bold": False}}},
                         "fields": "userEnteredFormat(wrapStrategy,verticalAlignment,textFormat.bold)"}},
         {"repeatCell": {"range": {"sheetId": tab_id, "startRowIndex": 0, "endRowIndex": 1,
-                                  "startColumnIndex": 0, "endColumnIndex": 6},
+                                  "startColumnIndex": 0, "endColumnIndex": 7},
                         "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP", "verticalAlignment": "MIDDLE",
                                                        "textFormat": {"bold": True}}},
                         "fields": "userEnteredFormat(wrapStrategy,verticalAlignment,textFormat.bold)"}},
@@ -211,7 +211,7 @@ def format_day_tab(token, sheet_id, tab_id):
 def _format_meeting_row(token, sheet_id, tab_id, row_number):
     requests = [
         {"repeatCell": {"range": {"sheetId": tab_id, "startRowIndex": row_number - 1, "endRowIndex": row_number,
-                                  "startColumnIndex": 0, "endColumnIndex": 6},
+                                  "startColumnIndex": 0, "endColumnIndex": 7},
                         "cell": {"userEnteredFormat": {"wrapStrategy": "CLIP", "verticalAlignment": "MIDDLE",
                                                        "textFormat": {"bold": False}}},
                         "fields": "userEnteredFormat(wrapStrategy,verticalAlignment,textFormat.bold)"}},
@@ -288,6 +288,7 @@ def _meeting_values(conn, meeting):
         f"{int(end) // 60:02d}:{int(end) % 60:02d} into the meeting",
         ", ".join(people),
         transcript,
+        (meeting["mom"] if "mom" in meeting.keys() and meeting["mom"] else ""),
     ]
 
 
@@ -301,7 +302,7 @@ def sync(conn):
     token = access_token(client_id, client_secret)
 
     meetings = conn.execute(
-        "SELECT m.id, m.title, m.started_at FROM meetings m "
+        "SELECT m.id, m.title, m.started_at, m.mom FROM meetings m "
         "WHERE EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id = m.id) ORDER BY m.id"
     ).fetchall()
 

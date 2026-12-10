@@ -159,6 +159,21 @@ class GoogleSheetSync:
                 logger.error(f"Error draining final buffer: {e}")
 
             if self.sync_engine and self.conn:
+                if self.db_meeting_id is not None and self.store:
+                    try:
+                        segs = self.store.get_transcript(self.conn, self.db_meeting_id)
+                        if len(segs) >= 3:
+                            lines = [f"{s.get('speaker') or 'Attendee'}: {s.get('text', '')}" for s in segs]
+                            parts = [r[0] for r in self.conn.execute(
+                                "SELECT name FROM participants WHERE meeting_id = ?", (self.db_meeting_id,)
+                            ).fetchall()]
+                            import intelligence as _intel
+                            mom_text = _intel.generate_meeting_mom(lines, parts)
+                            if mom_text:
+                                self.store.save_meeting_mom(self.conn, self.db_meeting_id, mom_text)
+                                logger.info(f"[MOM] Generated & saved Minutes of Meeting ({len(mom_text)} chars).")
+                    except Exception as mom_err:
+                        logger.warning(f"[MOM] Could not generate MOM on flush: {mom_err}")
                 try:
                     self.sync_engine.sync(self.conn)
                     self._dirty = False

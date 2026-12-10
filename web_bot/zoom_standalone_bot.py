@@ -265,21 +265,47 @@ class ZoomStandaloneBot:
             return self._latest_active_speaker
 
     def get_speaker_for_span(self, start_epoch: float, end_epoch: float) -> Optional[str]:
-        """Majority-votes active speaker across [start_epoch, end_epoch], avoiding edge flickers."""
+        """Center-weighted, UI-lag-compensated speaker attribution with flicker filtering & overlap tagging."""
         with self._speaker_lock:
             if not self._speaker_timeline:
                 return self._latest_active_speaker
-            lo = start_epoch - 0.15
-            hi = max(start_epoch, end_epoch) + 0.15
-            votes = {}
-            last_ts = {}
-            for ts, name in self._speaker_timeline:
-                if name and lo <= ts <= hi:
-                    w = 1.4 if ts >= (start_epoch + 0.2) else 1.0
+            end_t = max(start_epoch, end_epoch)
+            dur = max(0.2, end_t - start_epoch)
+            mid_lo = start_epoch + 0.2 * dur
+            mid_hi = start_epoch + 0.8 * dur
+
+            # Zoom active-speaker UI border typically lags speech onset/offset by ~150-300ms
+            lo = start_epoch + 0.05
+            hi = end_t + 0.35
+            samples = [(ts, name) for ts, name in self._speaker_timeline if name and lo <= ts <= hi]
+            if not samples:
+                lo_fb = start_epoch - 0.15
+                samples = [(ts, name) for ts, name in self._speaker_timeline if name and lo_fb <= ts <= hi]
+
+            if samples:
+                votes = {}
+                counts = {}
+                last_ts = {}
+                for ts, name in samples:
+                    w = 1.8 if (mid_lo <= ts <= mid_hi) else 1.0
                     votes[name] = votes.get(name, 0.0) + w
+                    counts[name] = counts.get(name, 0) + 1
                     last_ts[name] = ts
-            if votes:
-                return max(votes.keys(), key=lambda n: (votes[n], last_ts[n]))
+
+                # Drop 1-sample noise flickers when another speaker has >=3 samples
+                max_cnt = max(counts.values())
+                if len(votes) > 1 and max_cnt >= 3:
+                    filtered = {n: v for n, v in votes.items() if counts[n] > 1}
+                    if filtered:
+                        votes = filtered
+
+                ranked = sorted(votes.keys(), key=lambda n: (votes[n], last_ts[n]), reverse=True)
+                if len(ranked) >= 2:
+                    s1, s2 = ranked[0], ranked[1]
+                    total_v = sum(votes.values())
+                    if counts[s2] >= 3 and total_v > 0 and (votes[s2] / total_v) >= 0.35:
+                        return f"{s1} / {s2}"
+                return ranked[0]
         return self.get_active_speaker_name(at_epoch=(start_epoch + max(start_epoch, end_epoch)) / 2.0)
 
     def _poll_active_speaker_browser(self) -> Optional[str]:
@@ -476,398 +502,461 @@ class ZoomStandaloneBot:
             return False
 
     def _run_browser(self):
+        intentional_exit = False
+        rejoin_attempts = 0
+        max_rejoin_attempts = 3
+        rejoin_backoffs = [3, 6, 10]
+
         try:
-            with sync_playwright() as p:
-                self.playwright = p
-                zoom_headless = os.getenv("ZOOM_HEADLESS", "true").strip().lower() in ("1", "true", "yes", "on")
-                logger.info(f"Launching Zoom Web Client (headless={zoom_headless})...")
-
-                chrome_args = [
-                    "--disable-blink-features=AutomationControlled",
-                    "--use-fake-ui-for-media-stream",
-                    "--use-fake-device-for-media-stream",
-                    "--autoplay-policy=no-user-gesture-required",
-                    "--no-sandbox",
-                    "--disable-infobars",
-                ]
-                if os.path.exists(SILENCE_WAV):
-                    chrome_args.append(f"--use-file-for-fake-audio-capture={SILENCE_WAV}")
-
-                self.browser = p.chromium.launch(
-                    headless=zoom_headless,
-                    ignore_default_args=["--enable-automation"],
-                    args=chrome_args
-                )
-                self.context = self.browser.new_context(
-                    permissions=["microphone", "camera"],
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                    viewport={"width": 1280, "height": 720},
-                    locale="en-US"
-                )
+            while self.is_running and not intentional_exit:
+                need_rejoin = False
                 try:
-                    self.context.grant_permissions(["microphone", "camera"], origin="https://app.zoom.us")
-                except Exception:
-                    pass
-                self.page = self.context.new_page()
+                    with sync_playwright() as p:
+                        self.playwright = p
+                        zoom_headless = os.getenv("ZOOM_HEADLESS", "true").strip().lower() in ("1", "true", "yes", "on")
+                        if rejoin_attempts > 0:
+                            logger.info(f"[AutoRejoin] Launching Zoom Web Client for rejoin attempt {rejoin_attempts}/{max_rejoin_attempts} (headless={zoom_headless})...")
+                        else:
+                            logger.info(f"Launching Zoom Web Client (headless={zoom_headless})...")
 
-                # Log any Zoom WebAudio errors in console for visibility
-                self.page.on("console", lambda msg: logger.debug(f"[Browser:{msg.type}] {msg.text}") if "audiomixer" in msg.text.lower() or msg.type == "error" else None)
+                        chrome_args = [
+                            "--disable-blink-features=AutomationControlled",
+                            "--use-fake-ui-for-media-stream",
+                            "--use-fake-device-for-media-stream",
+                            "--autoplay-policy=no-user-gesture-required",
+                            "--no-sandbox",
+                            "--disable-infobars",
+                        ]
+                        if os.path.exists(SILENCE_WAV):
+                            chrome_args.append(f"--use-file-for-fake-audio-capture={SILENCE_WAV}")
 
-                # Stealth + 48kHz OS-Rate WebAudio Mixer Bridge
-                self.page.add_init_script("""
-                    // 1. Stealth anti-bot masks
-                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                    window.chrome = { runtime: {}, loadTimes: function(){}, csi: function(){}, app: {} };
+                        self.browser = p.chromium.launch(
+                            headless=zoom_headless,
+                            ignore_default_args=["--enable-automation"],
+                            args=chrome_args
+                        )
+                        self.context = self.browser.new_context(
+                            permissions=["microphone", "camera"],
+                            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                            viewport={"width": 1280, "height": 720},
+                            locale="en-US"
+                        )
+                        try:
+                            self.context.grant_permissions(["microphone", "camera"], origin="https://app.zoom.us")
+                        except Exception:
+                            pass
+                        self.page = self.context.new_page()
 
-                    // Hide "fake" word in device labels so Zoom anti-bot treats mic as normal Windows hardware
-                    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-                        const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
-                        navigator.mediaDevices.enumerateDevices = async () => {
-                            const devs = await origEnum();
-                            return devs
-                                .filter(d => d.kind !== "videoinput")
-                                .map(d => {
-                                    const label = d.kind === "audioinput" ? "Microphone (Realtek(R) Audio)" : "Speakers (Realtek(R) Audio)";
-                                    return new Proxy(d, {
-                                        get(target, prop) {
-                                            if (prop === "label") return label;
-                                            if (prop === "toJSON") return () => ({ deviceId: target.deviceId, kind: target.kind, label: label, groupId: target.groupId });
-                                            const val = Reflect.get(target, prop);
-                                            return typeof val === "function" ? val.bind(target) : val;
-                                        }
-                                    });
-                                });
-                        };
-                    }
+                        # Log any Zoom WebAudio errors in console for visibility
+                        self.page.on("console", lambda msg: logger.debug(f"[Browser:{msg.type}] {msg.text}") if "audiomixer" in msg.text.lower() or msg.type == "error" else None)
 
-                    // 2. Native-Rate WebAudio Multi-Destination Mixer + Track Consumer Tracking
-                    window._zoomAudioCtx = null;
-                    window._zoomAudioDests = [];
-                    window._activeSources = [];
-                    window._zoomAnalyser = null;
-                    window._zoomRtcSenders = [];
-                    window._zoomConsumedTracks = 0;
+                        # Stealth + 48kHz OS-Rate WebAudio Mixer Bridge
+                        self.page.add_init_script("""
+                            // 1. Stealth anti-bot masks
+                            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                            window.chrome = { runtime: {}, loadTimes: function(){}, csi: function(){}, app: {} };
 
-                    // Monitor whether Zoom actually attaches our track to RTCPeerConnection or AudioContext
-                    if (window.RTCPeerConnection) {
-                        const origAddTrack = RTCPeerConnection.prototype.addTrack;
-                        RTCPeerConnection.prototype.addTrack = function(track, ...streams) {
-                            if (track && track.kind === "audio") {
-                                window._zoomConsumedTracks += 1;
-                                window._zoomRtcSenders.push(this);
-                            }
-                            return origAddTrack.apply(this, [track, ...streams]);
-                        };
-                    }
-                    if (window.AudioContext) {
-                        const origCreateMSS = AudioContext.prototype.createMediaStreamSource;
-                        AudioContext.prototype.createMediaStreamSource = function(ms) {
-                            if (ms && ms.getAudioTracks && ms.getAudioTracks().some(t => t._isCruzBridge)) {
-                                window._zoomConsumedTracks += 1;
-                            }
-                            return origCreateMSS.call(this, ms);
-                        };
-                    }
-
-                    const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-                    navigator.mediaDevices.getUserMedia = async (constraints) => {
-                        let nativeStream;
-                        try {
-                            nativeStream = await origGetUserMedia(constraints || { audio: true });
-                        } catch (err) {
-                            try {
-                                nativeStream = await origGetUserMedia({ audio: true, video: false });
-                            } catch (e2) {
-                                nativeStream = await origGetUserMedia({ audio: true });
-                            }
-                        }
-                        const nativeTrack = nativeStream.getAudioTracks()[0];
-                        const nativeSettings = nativeTrack ? nativeTrack.getSettings() : { deviceId: "default", channelCount: 1 };
-
-                        try {
-                            if (!window._zoomAudioCtx) {
-                                window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                                window._zoomAnalyser = window._zoomAudioCtx.createAnalyser();
-                                window._zoomAnalyser.fftSize = 256;
-                            }
-                            if (window._zoomAudioCtx.state === 'suspended') {
-                                await window._zoomAudioCtx.resume();
+                            // Hide "fake" word in device labels so Zoom anti-bot treats mic as normal Windows hardware
+                            if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+                                const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                                navigator.mediaDevices.enumerateDevices = async () => {
+                                    const devs = await origEnum();
+                                    return devs
+                                        .filter(d => d.kind !== "videoinput")
+                                        .map(d => {
+                                            const label = d.kind === "audioinput" ? "Microphone (Realtek(R) Audio)" : "Speakers (Realtek(R) Audio)";
+                                            return new Proxy(d, {
+                                                get(target, prop) {
+                                                    if (prop === "label") return label;
+                                                    if (prop === "toJSON") return () => ({ deviceId: target.deviceId, kind: target.kind, label: label, groupId: target.groupId });
+                                                    const val = Reflect.get(target, prop);
+                                                    return typeof val === "function" ? val.bind(target) : val;
+                                                }
+                                            });
+                                        });
+                                };
                             }
 
-                            // Fresh MediaStreamDestination per getUserMedia so probe .stop() never kills meeting audio!
-                            const dest = window._zoomAudioCtx.createMediaStreamDestination();
-                            const micSource = window._zoomAudioCtx.createMediaStreamSource(nativeStream);
-                            micSource.connect(dest);
-                            micSource.connect(window._zoomAnalyser);
+                            // 2. Native-Rate WebAudio Multi-Destination Mixer + Track Consumer Tracking
+                            window._zoomAudioCtx = null;
+                            window._zoomAudioDests = [];
+                            window._activeSources = [];
+                            window._zoomAnalyser = null;
+                            window._zoomRtcSenders = [];
+                            window._zoomConsumedTracks = 0;
 
-                            const outStream = dest.stream;
-                            const outTrack = outStream.getAudioTracks()[0];
-                            if (outTrack) {
-                                outTrack._isCruzBridge = true;
-                                const origSettings = outTrack.getSettings.bind(outTrack);
-                                outTrack.getSettings = () => Object.assign({}, origSettings(), nativeSettings);
+                            // Monitor whether Zoom actually attaches our track to RTCPeerConnection or AudioContext
+                            if (window.RTCPeerConnection) {
+                                const origAddTrack = RTCPeerConnection.prototype.addTrack;
+                                RTCPeerConnection.prototype.addTrack = function(track, ...streams) {
+                                    if (track && track.kind === "audio") {
+                                        window._zoomConsumedTracks += 1;
+                                        window._zoomRtcSenders.push(this);
+                                    }
+                                    return origAddTrack.apply(this, [track, ...streams]);
+                                };
+                            }
+                            if (window.AudioContext) {
+                                const origCreateMSS = AudioContext.prototype.createMediaStreamSource;
+                                AudioContext.prototype.createMediaStreamSource = function(ms) {
+                                    if (ms && ms.getAudioTracks && ms.getAudioTracks().some(t => t._isCruzBridge)) {
+                                        window._zoomConsumedTracks += 1;
+                                    }
+                                    return origCreateMSS.call(this, ms);
+                                };
+                            }
+
+                            const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                            navigator.mediaDevices.getUserMedia = async (constraints) => {
+                                let nativeStream;
                                 try {
-                                    Object.defineProperty(outTrack, 'label', { get: () => "Microphone (Realtek(R) Audio)" });
-                                } catch(_) {}
-                            }
-
-                            // Prune ended destinations & register this live destination
-                            window._zoomAudioDests = window._zoomAudioDests.filter(d => {
-                                const tr = d.stream.getAudioTracks()[0];
-                                return tr && tr.readyState === "live";
-                            });
-                            window._zoomAudioDests.push(dest);
-                            return outStream;
-                        } catch (e) {
-                            console.error("AudioMixer bridge fallback:", e);
-                            return nativeStream;
-                        }
-                    };
-
-                    window.playPcmIntoZoom = async function(base64Pcm, sampleRate = 16000) {
-                        try {
-                            if (!window._zoomAudioCtx) {
-                                window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                            }
-                            if (window._zoomAudioCtx.state === 'suspended') {
-                                await window._zoomAudioCtx.resume();
-                            }
-                            window._zoomAudioDests = window._zoomAudioDests.filter(d => {
-                                const tr = d.stream.getAudioTracks()[0];
-                                return tr && tr.readyState === "live";
-                            });
-
-                            const binary = atob(base64Pcm);
-                            const len = binary.length;
-                            const bytes = new Uint8Array(len);
-                            for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-                            const int16 = new Int16Array(bytes.buffer);
-                            const float32 = new Float32Array(int16.length);
-                            for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
-
-                            const buffer = window._zoomAudioCtx.createBuffer(1, float32.length, sampleRate);
-                            buffer.copyToChannel(float32, 0);
-
-                            const source = window._zoomAudioCtx.createBufferSource();
-                            source.buffer = buffer;
-                            const gainNode = window._zoomAudioCtx.createGain ? window._zoomAudioCtx.createGain() : null;
-                            const outNode = gainNode || source;
-                            if (gainNode) {
-                                gainNode.gain.value = 0.72;
-                                source.connect(gainNode);
-                            }
-                            for (const d of window._zoomAudioDests) {
-                                outNode.connect(d);
-                            }
-                            if (window._zoomAnalyser) outNode.connect(window._zoomAnalyser);
-
-                            // Prevent GC while playing
-                            window._activeSources.push(source);
-                            source.onended = () => {
-                                window._activeSources = window._activeSources.filter(s => s !== source);
-                            };
-                            source.start();
-
-                            const errBanner = (document.body.innerText || "").includes("Your microphone is not working");
-                            return {
-                                ok: true,
-                                samples: float32.length,
-                                liveDests: window._zoomAudioDests.length,
-                                consumed: window._zoomConsumedTracks,
-                                micErrorBanner: errBanner,
-                                ctxRate: window._zoomAudioCtx.sampleRate,
-                                state: window._zoomAudioCtx.state
-                            };
-                        } catch (err) {
-                            console.error("playPcmIntoZoom error:", err);
-                            return { ok: false, error: String(err) };
-                        }
-                    };
-
-                    window.stopZoomAudio = function() {
-                        try {
-                            if (window._activeSources) {
-                                for (const s of window._activeSources) {
-                                    try { s.stop(); } catch(_) {}
+                                    nativeStream = await origGetUserMedia(constraints || { audio: true });
+                                } catch (err) {
+                                    try {
+                                        nativeStream = await origGetUserMedia({ audio: true, video: false });
+                                    } catch (e2) {
+                                        nativeStream = await origGetUserMedia({ audio: true });
+                                    }
                                 }
-                                window._activeSources = [];
-                            }
-                            return true;
-                        } catch (e) {
-                            return false;
-                        }
-                    };
-                """)
+                                const nativeTrack = nativeStream.getAudioTracks()[0];
+                                const nativeSettings = nativeTrack ? nativeTrack.getSettings() : { deviceId: "default", channelCount: 1 };
 
-                join_url = f"https://app.zoom.us/wc/join/{self.meeting_id}"
-                logger.info(f"Navigating to Zoom meeting: {join_url}")
-                for nav_try in range(2):
-                    try:
-                        self.page.goto(join_url, wait_until="domcontentloaded", timeout=45000)
-                        break
-                    except Exception as nav_err:
-                        if nav_try == 1 or not self.is_running:
-                            raise nav_err
-                        logger.warning(f"Zoom navigation retry ({nav_try + 1}/2): {nav_err}")
-                        time.sleep(1.0)
+                                try {
+                                    if (!window._zoomAudioCtx) {
+                                        window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                                        window._zoomAnalyser = window._zoomAudioCtx.createAnalyser();
+                                        window._zoomAnalyser.fftSize = 256;
+                                    }
+                                    if (window._zoomAudioCtx.state === 'suspended') {
+                                        await window._zoomAudioCtx.resume();
+                                    }
 
-                try:
-                    cookie_btn = self.page.locator("#onetrust-accept-btn-handler, button:has-text('Accept All')").first
-                    if cookie_btn.is_visible(timeout=3000):
-                        cookie_btn.click()
-                except Exception:
-                    pass
+                                    // Fresh MediaStreamDestination per getUserMedia so probe .stop() never kills meeting audio!
+                                    const dest = window._zoomAudioCtx.createMediaStreamDestination();
+                                    const micSource = window._zoomAudioCtx.createMediaStreamSource(nativeStream);
+                                    micSource.connect(dest);
+                                    micSource.connect(window._zoomAnalyser);
 
-                name_input = self.page.locator("input#input-for-name, input[name='inputname'], input[placeholder*='name' i]").first
-                name_input.wait_for(state="visible", timeout=45000)
-                name_input.fill("")
-                name_input.fill(self.bot_name)
-                time.sleep(0.5)
+                                    const outStream = dest.stream;
+                                    const outTrack = outStream.getAudioTracks()[0];
+                                    if (outTrack) {
+                                        outTrack._isCruzBridge = true;
+                                        const origSettings = outTrack.getSettings.bind(outTrack);
+                                        outTrack.getSettings = () => Object.assign({}, origSettings(), nativeSettings);
+                                        try {
+                                            Object.defineProperty(outTrack, 'label', { get: () => "Microphone (Realtek(R) Audio)" });
+                                        } catch(_) {}
+                                    }
 
-                if self.passcode:
-                    try:
-                        pwd_input = self.page.locator("input#input-for-pwd, input[name='inputpwd']").first
-                        if pwd_input.is_visible(timeout=2000):
-                            pwd_input.fill(self.passcode)
-                    except Exception:
-                        pass
+                                    // Prune ended destinations & register this live destination
+                                    window._zoomAudioDests = window._zoomAudioDests.filter(d => {
+                                        const tr = d.stream.getAudioTracks()[0];
+                                        return tr && tr.readyState === "live";
+                                    });
+                                    window._zoomAudioDests.push(dest);
+                                    return outStream;
+                                } catch (e) {
+                                    console.error("AudioMixer bridge fallback:", e);
+                                    return nativeStream;
+                                }
+                            };
 
-                try:
-                    join_btn = self.page.locator("button.preview-join-button, button#joinBtn, button:has-text('Join')").first
-                    join_btn.click()
-                except Exception as e:
-                    logger.warning(f"Join button note: {e}")
+                            window.playPcmIntoZoom = async function(base64Pcm, sampleRate = 16000) {
+                                try {
+                                    if (!window._zoomAudioCtx) {
+                                        window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                                    }
+                                    if (window._zoomAudioCtx.state === 'suspended') {
+                                        await window._zoomAudioCtx.resume();
+                                    }
+                                    window._zoomAudioDests = window._zoomAudioDests.filter(d => {
+                                        const tr = d.stream.getAudioTracks()[0];
+                                        return tr && tr.readyState === "live";
+                                    });
 
-                logger.info("Join button clicked. Waiting for host admission...")
+                                    const binary = atob(base64Pcm);
+                                    const len = binary.length;
+                                    const bytes = new Uint8Array(len);
+                                    for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+                                    const int16 = new Int16Array(bytes.buffer);
+                                    const float32 = new Float32Array(int16.length);
+                                    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
 
-                start_wait = time.time()
-                waiting_announced = False
-                connecting_announced = False
-                in_meeting = False
+                                    const buffer = window._zoomAudioCtx.createBuffer(1, float32.length, sampleRate);
+                                    buffer.copyToChannel(float32, 0);
 
-                leave_loc = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn")
-                audio_loc = self.page.locator("button:has-text('Join Audio'), button[aria-label*='Join Audio' i], button:has-text('Mute'), button[aria-label*='Mute' i], button:has-text('Unmute'), button[aria-label*='Unmute' i], button.join-audio-by-voip")
-                part_loc = self.page.locator("button:has-text('Participants'), button[aria-label*='Participants' i], button:has-text('Share'), button[aria-label*='Share' i]")
-                video_loc = self.page.locator("#wc-container-left, .video-avatar__avatar-title, [class*='speaker-active'], .gallery-video")
+                                    const source = window._zoomAudioCtx.createBufferSource();
+                                    source.buffer = buffer;
+                                    const gainNode = window._zoomAudioCtx.createGain ? window._zoomAudioCtx.createGain() : null;
+                                    const outNode = gainNode || source;
+                                    if (gainNode) {
+                                        gainNode.gain.value = 0.72;
+                                        source.connect(gainNode);
+                                    }
+                                    for (const d of window._zoomAudioDests) {
+                                        outNode.connect(d);
+                                    }
+                                    if (window._zoomAnalyser) outNode.connect(window._zoomAnalyser);
 
-                while self.is_running and (time.time() - start_wait < 300):
-                    try:
-                        body_txt = self.page.inner_text("body").lower()
-                        is_waiting = any(w in body_txt for w in ("waiting for the host", "host will let you in", "waiting room", "please wait"))
-                        is_connecting = any(w in body_txt for w in ("connecting...", "joining meeting...", "joining..."))
+                                    // Prevent GC while playing
+                                    window._activeSources.push(source);
+                                    source.onended = () => {
+                                        window._activeSources = window._activeSources.filter(s => s !== source);
+                                    };
+                                    source.start();
 
-                        if is_waiting and not waiting_announced:
-                            logger.info("Cruz Scribe is in Zoom Waiting Room. Waiting for host to admit...")
-                            waiting_announced = True
-                        elif is_connecting and not connecting_announced:
-                            logger.info("Connecting to Zoom meeting session... Please wait.")
-                            connecting_announced = True
+                                    const errBanner = (document.body.innerText || "").includes("Your microphone is not working");
+                                    return {
+                                        ok: true,
+                                        samples: float32.length,
+                                        liveDests: window._zoomAudioDests.length,
+                                        consumed: window._zoomConsumedTracks,
+                                        micErrorBanner: errBanner,
+                                        ctxRate: window._zoomAudioCtx.sampleRate,
+                                        state: window._zoomAudioCtx.state
+                                    };
+                                } catch (err) {
+                                    console.error("playPcmIntoZoom error:", err);
+                                    return { ok: false, error: String(err) };
+                                }
+                            };
 
-                        has_leave = leave_loc.first.is_visible(timeout=300)
-                        has_audio = audio_loc.first.is_visible(timeout=300)
-                        has_part = part_loc.first.is_visible(timeout=300)
-                        has_video = video_loc.first.is_visible(timeout=300)
+                            window.stopZoomAudio = function() {
+                                try {
+                                    if (window._activeSources) {
+                                        for (const s of window._activeSources) {
+                                            try { s.stop(); } catch(_) {}
+                                        }
+                                        window._activeSources = [];
+                                    }
+                                    return true;
+                                } catch (e) {
+                                    return false;
+                                }
+                            };
+                        """)
 
-                        if has_leave and (has_audio or has_part or has_video) and not is_waiting and not is_connecting:
-                            time.sleep(1.0)
-                            in_meeting = True
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.8)
-
-                if not in_meeting:
-                    logger.error("Timed out waiting for host admission.")
-                    self.stop()
-                    return
-
-                logger.info("Cruz Scribe has successfully entered the meeting.")
-                self.is_connected = True
-
-                # Join Computer Audio + verify unmuted before speaking intro (up to 15 attempts)
-                for attempt in range(15):
-                    # Click a Join Audio button only on the first attempt; later attempts just check the mute state.
-                    if self._ensure_audio_joined_and_unmuted(allow_join=(attempt == 0)):
-                        break
-                    time.sleep(1.0)
-
-                # Wait for Zoom WebRTC audio destination & track attachment before greeting
-                for _ in range(12):
-                    try:
-                        if self.page.evaluate("() => (window._zoomConsumedTracks || 0) >= 1 && (window._zoomAudioDests || []).length >= 1"):
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.5)
-                time.sleep(1.5)
-
-                # Let _scan_participants open Participants panel once cleanly
-                self._scan_participants()
-
-                if self.on_connect:
-                    def _run_on_connect():
-                        try:
-                            self.on_connect()
-                        except Exception as e:
-                            logger.error(f"Error in on_connect callback: {e}")
-                    threading.Thread(target=_run_on_connect, daemon=True).start()
-
-                last_part_check = 0
-                last_spk_check = 0
-                last_end_check = 0
-                while self.is_running:
-                    now_t = time.time()
-                    if now_t - last_spk_check > 0.25:
-                        last_spk_check = now_t
-                        self._poll_active_speaker_browser()
-
-                    if now_t - last_part_check > 2.5:
-                        last_part_check = now_t
-                        self._scan_participants()
-
-                    if now_t - last_end_check > 2.0:
-                        last_end_check = now_t
-                        try:
-                            page_text = self.page.inner_text("body").lower()
-                            if "this meeting has been ended by host" in page_text or "you have been removed" in page_text:
-                                logger.info("Meeting ended by host.")
+                        join_url = f"https://app.zoom.us/wc/join/{self.meeting_id}"
+                        logger.info(f"Navigating to Zoom meeting: {join_url}")
+                        for nav_try in range(2):
+                            try:
+                                self.page.goto(join_url, wait_until="domcontentloaded", timeout=45000)
                                 break
+                            except Exception as nav_err:
+                                if nav_try == 1 or not self.is_running:
+                                    raise nav_err
+                                logger.warning(f"Zoom navigation retry ({nav_try + 1}/2): {nav_err}")
+                                time.sleep(1.0)
+
+                        try:
+                            cookie_btn = self.page.locator("#onetrust-accept-btn-handler, button:has-text('Accept All')").first
+                            if cookie_btn.is_visible(timeout=3000):
+                                cookie_btn.click()
                         except Exception:
                             pass
 
-                    try:
-                        action, data = self.action_queue.get(timeout=0.2)
-                        if action == "STOP":
-                            break
-                        elif action == "STOP_AUDIO":
-                            if not self.is_running or not self.page or self.page.is_closed():
-                                break
-                            try:
-                                self.page.evaluate("() => window.stopZoomAudio && window.stopZoomAudio()")
-                                logger.info("[AudioBroadcast] Stopped Zoom WebRTC audio playback.")
-                            except Exception as stop_e:
-                                logger.debug(f"Audio stop evaluate note: {stop_e}")
-                        elif action == "BROADCAST_AUDIO":
-                            if not self.is_running or not self.page or self.page.is_closed():
-                                break
-                            self._ensure_audio_joined_and_unmuted(allow_join=False)
-                            b64_pcm, srate = data
-                            res = self.page.evaluate("([b, s]) => window.playPcmIntoZoom(b, s)", [b64_pcm, srate])
-                            logger.info(f"[AudioBroadcast] Injected into Zoom WebRTC -> {res}")
-                    except queue.Empty:
-                        continue
-                    except Exception as e:
-                        logger.error(f"Action loop error: {e}")
+                        name_input = self.page.locator("input#input-for-name, input[name='inputname'], input[placeholder*='name' i]").first
+                        name_input.wait_for(state="visible", timeout=45000)
+                        name_input.fill("")
+                        name_input.fill(self.bot_name)
+                        time.sleep(0.5)
 
-        except Exception as e:
-            logger.error(f"Browser runtime error: {e}")
+                        if self.passcode:
+                            try:
+                                pwd_input = self.page.locator("input#input-for-pwd, input[name='inputpwd']").first
+                                if pwd_input.is_visible(timeout=2000):
+                                    pwd_input.fill(self.passcode)
+                            except Exception:
+                                pass
+
+                        try:
+                            join_btn = self.page.locator("button.preview-join-button, button#joinBtn, button:has-text('Join')").first
+                            join_btn.click()
+                        except Exception as e:
+                            logger.warning(f"Join button note: {e}")
+
+                        logger.info("Join button clicked. Waiting for host admission...")
+
+                        start_wait = time.time()
+                        waiting_announced = False
+                        connecting_announced = False
+                        in_meeting = False
+
+                        leave_loc = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn")
+                        audio_loc = self.page.locator("button:has-text('Join Audio'), button[aria-label*='Join Audio' i], button:has-text('Mute'), button[aria-label*='Mute' i], button:has-text('Unmute'), button[aria-label*='Unmute' i], button.join-audio-by-voip")
+                        part_loc = self.page.locator("button:has-text('Participants'), button[aria-label*='Participants' i], button:has-text('Share'), button[aria-label*='Share' i]")
+                        video_loc = self.page.locator("#wc-container-left, .video-avatar__avatar-title, [class*='speaker-active'], .gallery-video")
+
+                        while self.is_running and (time.time() - start_wait < 300):
+                            try:
+                                body_txt = self.page.inner_text("body").lower()
+                                is_waiting = any(w in body_txt for w in ("waiting for the host", "host will let you in", "waiting room", "please wait"))
+                                is_connecting = any(w in body_txt for w in ("connecting...", "joining meeting...", "joining..."))
+
+                                if is_waiting and not waiting_announced:
+                                    logger.info("Cruz Scribe is in Zoom Waiting Room. Waiting for host to admit...")
+                                    waiting_announced = True
+                                elif is_connecting and not connecting_announced:
+                                    logger.info("Connecting to Zoom meeting session... Please wait.")
+                                    connecting_announced = True
+
+                                has_leave = leave_loc.first.is_visible(timeout=300)
+                                has_audio = audio_loc.first.is_visible(timeout=300)
+                                has_part = part_loc.first.is_visible(timeout=300)
+                                has_video = video_loc.first.is_visible(timeout=300)
+
+                                if has_leave and (has_audio or has_part or has_video) and not is_waiting and not is_connecting:
+                                    time.sleep(1.0)
+                                    in_meeting = True
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.8)
+
+                        if not in_meeting:
+                            logger.error("Timed out waiting for host admission.")
+                            intentional_exit = True
+                            self.stop()
+                            return
+
+                        rejoin_attempts = 0
+                        logger.info("Cruz Scribe has successfully entered the meeting.")
+                        self.is_connected = True
+
+                        # Join Computer Audio + verify unmuted before speaking intro (up to 15 attempts)
+                        for attempt in range(15):
+                            # Click a Join Audio button only on the first attempt; later attempts just check the mute state.
+                            if self._ensure_audio_joined_and_unmuted(allow_join=(attempt == 0)):
+                                break
+                            time.sleep(1.0)
+
+                        # Wait for Zoom WebRTC audio destination & track attachment before greeting
+                        for _ in range(12):
+                            try:
+                                if self.page.evaluate("() => (window._zoomConsumedTracks || 0) >= 1 && (window._zoomAudioDests || []).length >= 1"):
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.5)
+                        time.sleep(1.5)
+
+                        # Let _scan_participants open Participants panel once cleanly
+                        self._scan_participants()
+
+                        if self.on_connect:
+                            def _run_on_connect():
+                                try:
+                                    self.on_connect()
+                                except Exception as e:
+                                    logger.error(f"Error in on_connect callback: {e}")
+                            threading.Thread(target=_run_on_connect, daemon=True).start()
+
+                        last_part_check = 0
+                        last_spk_check = 0
+                        last_end_check = 0
+                        disconnect_banner_since = 0.0
+                        while self.is_running:
+                            if not self.page or self.page.is_closed():
+                                logger.warning("[AutoRejoin] Zoom browser page closed unexpectedly.")
+                                need_rejoin = True
+                                break
+
+                            now_t = time.time()
+                            if now_t - last_spk_check > 0.15:
+                                last_spk_check = now_t
+                                self._poll_active_speaker_browser()
+
+                            if now_t - last_part_check > 2.5:
+                                last_part_check = now_t
+                                self._scan_participants()
+
+                            if now_t - last_end_check > 2.0:
+                                last_end_check = now_t
+                                try:
+                                    page_text = self.page.inner_text("body").lower()
+                                    if "this meeting has been ended by host" in page_text or "you have been removed" in page_text:
+                                        logger.info("Meeting ended by host.")
+                                        intentional_exit = True
+                                        break
+                                    net_drop = any(
+                                        msg in page_text
+                                        for msg in (
+                                            "lost connection",
+                                            "cannot connect to the meeting",
+                                            "failed to connect",
+                                            "unable to connect",
+                                            "reconnecting...",
+                                        )
+                                    )
+                                    if net_drop:
+                                        if disconnect_banner_since == 0.0:
+                                            disconnect_banner_since = now_t
+                                        elif now_t - disconnect_banner_since >= 20.0:
+                                            logger.warning("[AutoRejoin] Zoom connection lost for >20s — triggering auto-rejoin...")
+                                            need_rejoin = True
+                                            break
+                                    else:
+                                        disconnect_banner_since = 0.0
+                                except Exception:
+                                    pass
+
+                            try:
+                                action, data = self.action_queue.get(timeout=0.2)
+                                if action == "STOP":
+                                    intentional_exit = True
+                                    break
+                                elif action == "STOP_AUDIO":
+                                    if not self.is_running or not self.page or self.page.is_closed():
+                                        need_rejoin = self.is_running and not intentional_exit
+                                        break
+                                    try:
+                                        self.page.evaluate("() => window.stopZoomAudio && window.stopZoomAudio()")
+                                        logger.info("[AudioBroadcast] Stopped Zoom WebRTC audio playback.")
+                                    except Exception as stop_e:
+                                        logger.debug(f"Audio stop evaluate note: {stop_e}")
+                                elif action == "BROADCAST_AUDIO":
+                                    if not self.is_running or not self.page or self.page.is_closed():
+                                        need_rejoin = self.is_running and not intentional_exit
+                                        break
+                                    self._ensure_audio_joined_and_unmuted(allow_join=False)
+                                    b64_pcm, srate = data
+                                    res = self.page.evaluate("([b, s]) => window.playPcmIntoZoom(b, s)", [b64_pcm, srate])
+                                    logger.info(f"[AudioBroadcast] Injected into Zoom WebRTC -> {res}")
+                            except queue.Empty:
+                                continue
+                            except Exception as e:
+                                logger.error(f"Action loop error: {e}")
+
+                except Exception as e:
+                    logger.error(f"Browser runtime error: {e}")
+                    if self.is_running and not intentional_exit:
+                        need_rejoin = True
+                finally:
+                    self.is_connected = False
+                    if self.browser:
+                        try:
+                            self.browser.close()
+                        except Exception:
+                            pass
+                        self.browser = None
+                        self.page = None
+
+                if intentional_exit or not self.is_running or not need_rejoin:
+                    break
+
+                rejoin_attempts += 1
+                if rejoin_attempts > max_rejoin_attempts:
+                    logger.error(f"[AutoRejoin] Exceeded max rejoin attempts ({max_rejoin_attempts}). Exiting cleanly.")
+                    break
+
+                wait_s = rejoin_backoffs[min(rejoin_attempts - 1, len(rejoin_backoffs) - 1)]
+                logger.info(f"[AutoRejoin] Waiting {wait_s}s before rejoin attempt {rejoin_attempts}/{max_rejoin_attempts}...")
+                for _ in range(wait_s * 5):
+                    if not self.is_running or intentional_exit:
+                        break
+                    time.sleep(0.2)
         finally:
             self.is_connected = False
-            if self.browser:
-                try:
-                    self.browser.close()
-                except Exception:
-                    pass
             logger.info("Cruz Scribe Zoom session ended.")
             if self.on_disconnect:
                 try:
@@ -1793,7 +1882,14 @@ def main():
     )
     listener_ref[0] = listener
 
+    admitted_once = False
+
     def on_admitted():
+        nonlocal admitted_once
+        if admitted_once:
+            logger.info("[AutoRejoin] Rejoined Zoom meeting — keeping existing audio listener & transcript stream.")
+            return
+        admitted_once = True
         logger.info("Delivering natural voice announcement...")
         speak_and_broadcast(CONSENT_ANNOUNCEMENT)
         logger.info("Starting Precision Dual Audio Listener...")

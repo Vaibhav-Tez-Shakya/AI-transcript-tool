@@ -660,3 +660,53 @@ def answer_meeting_question(
 ) -> str:
     """Universal wrapper supporting both calling conventions."""
     return answer_question(question=question, conversation_history=conversation_history, participants=current_participants, search_lines=search_lines)
+
+
+def generate_meeting_mom(transcript_lines: List[str], participants: Optional[List[str]] = None) -> str:
+    """Generates concise Minutes of Meeting (Summary, Key Decisions, Action Items) at meeting end."""
+    useful = [l for l in (transcript_lines or []) if l and _useful_transcript_line(l.split(": ", 1)[-1])]
+    if len(useful) < 3:
+        return ""
+    # Cap to ~120 representative lines (first 25 + last 95) so prompt stays fast & within limits
+    if len(useful) > 120:
+        sample = useful[:25] + ["..."] + useful[-95:]
+    else:
+        sample = useful
+    p_line = f"Participants: {', '.join(sorted(set(participants)))}\n" if participants else ""
+    mom_sys = (
+        "You are a concise meeting secretary. Produce clear English Minutes of Meeting strictly from the transcript. "
+        "Use exactly three short sections:\n"
+        "Summary:\n- ...\nKey Decisions:\n- ...\nAction Items:\n- Owner: Task\n"
+        "Write '- None recorded' if a section has nothing explicit. Do not invent facts."
+    )
+    mom_prompt = f"{p_line}Transcript:\n" + "\n".join(sample) + "\n\nMinutes of Meeting:"
+
+    gemini = _get_gemini_client()
+    if gemini and time.time() >= _gemini_qa_cooldown_until:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            from google.genai import types
+            cfg = types.GenerateContentConfig(
+                system_instruction=mom_sys,
+                temperature=0.2,
+                max_output_tokens=500,
+                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            )
+            ex = ThreadPoolExecutor(max_workers=1)
+            try:
+                resp = ex.submit(
+                    gemini.models.generate_content,
+                    model=GEMINI_QA_MODEL,
+                    contents=mom_prompt,
+                    config=cfg,
+                ).result(timeout=8.0)
+            finally:
+                ex.shutdown(wait=False)
+            if resp and resp.text and resp.text.strip():
+                return resp.text.strip()
+        except Exception as e:
+            logger.warning(f"[MOM] Gemini MOM error, trying Groq: {e}")
+
+    groq_ans = _query_groq(mom_prompt, system_prompt=mom_sys)
+    return groq_ans.strip() if groq_ans else ""

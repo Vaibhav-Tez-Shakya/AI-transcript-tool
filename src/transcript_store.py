@@ -58,6 +58,11 @@ def connect(db_path=None):
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    # Safe schema migration: ensure meetings.mom column exists for Auto MOM export
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
+    if "mom" not in cols:
+        conn.execute("ALTER TABLE meetings ADD COLUMN mom TEXT")
+        conn.commit()
     existed = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'segments_fts'").fetchone()
     conn.executescript(FTS_SCHEMA)
     if not existed:
@@ -135,6 +140,14 @@ def get_transcript(conn, meeting_id):
         (meeting_id,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def save_meeting_mom(conn, meeting_id, mom_text):
+    """Stores the generated Minutes of Meeting (MOM) for a meeting."""
+    if meeting_id is None:
+        return
+    conn.execute("UPDATE meetings SET mom = ? WHERE id = ?", (mom_text or "", meeting_id))
+    conn.commit()
 
 
 def search_time_range(meeting_id, start_sec, end_sec, limit=40):
