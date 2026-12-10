@@ -342,7 +342,8 @@ def _get_gemini_client():
         key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         if key:
             from google import genai
-            _gemini_client = genai.Client(api_key=key)
+            from google.genai import types
+            _gemini_client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=10000))
     return _gemini_client
 
 

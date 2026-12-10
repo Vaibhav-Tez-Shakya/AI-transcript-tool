@@ -1393,6 +1393,14 @@ def main():
                             continue
                         # If n_speaker is Room Mic or duplicate acoustic bleed of running query, drop it cleanly
                         if (difflib.SequenceMatcher(None, clean_n, clean_comb).ratio() >= 0.70 and len(clean_n) <= len(clean_comb) + 4) or (len(clean_n) >= 8 and clean_n in clean_comb):
+                            wh_words = {"who", "when", "where", "why", "what", "how"}
+                            n_wh = set(clean_n.split()) & wh_words
+                            comb_wh = set(clean_comb.split()) & wh_words
+                            if n_wh - comb_wh:
+                                logger.info(f"[QA Stitcher] Upgraded '{combined}' to clearer wh-question ({n_speaker}): '{n_text}'")
+                                chunks = [n_text.strip()]
+                                qa_queue.task_done()
+                                continue
                             logger.info(f"[QA Stitcher] Dropped acoustic duplicate of running query ({n_speaker}): '{n_text}'")
                             qa_queue.task_done()
                             continue
