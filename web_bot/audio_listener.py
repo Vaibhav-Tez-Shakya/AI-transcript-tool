@@ -645,7 +645,7 @@ class DualAudioListener:
         foreign_words = {"muy", "bueno", "buena", "gracias", "hola", "cosa", "porque", "alo",
                          "evet", "hayir", "obrigado", "entonces", "vamos",
                          "palabras", "seducir", "embarcado", "cargar", "cancelaran", "seis", "ayaya",
-                         "verdad", "custamos", "consegue", "cantora", "til",
+                         "verdad", "custamos", "consegue", "cantora",
                          "todo", "nunca", "cuando", "toca", "otras", "cosas", "saludado", "vaya", "usar", "pongo", "quede",
                          "claro", "recordarle", "donde", "vos", "segues", "instalar", "aque", "parecen", "venir",
                          "oui", "cest",

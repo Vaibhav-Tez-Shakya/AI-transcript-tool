@@ -462,32 +462,36 @@ class ZoomStandaloneBot:
                 "button:has-text('Computer Audio')",
                 "button.join-audio-by-voip",
             ]
-            clicked_modal = False
-            for m_sel in (modal_selectors if need_join else []):
-                try:
-                    btn = self.page.locator(m_sel).first
-                    if btn.is_visible(timeout=250):
-                        btn.click()
-                        logger.info(f"Clicked Zoom computer audio connect button: {m_sel}")
-                        clicked_modal = True
-                        time.sleep(1.5)
-                        break
-                except Exception:
-                    pass
+            def _click_computer_audio_modal() -> bool:
+                for m_sel in modal_selectors:
+                    try:
+                        btn = self.page.locator(m_sel).first
+                        if btn.is_visible(timeout=250):
+                            btn.click()
+                            logger.info(f"Clicked Zoom computer audio connect button: {m_sel}")
+                            time.sleep(1.5)
+                            return True
+                    except Exception:
+                        pass
+                return False
 
-            # 2. Second priority: If no modal was open, click toolbar "Join Audio" ONCE to trigger the modal
-            if not clicked_modal:
+            clicked_modal = _click_computer_audio_modal() if need_join else False
+
+            # 2. Second priority: If no modal was open, click toolbar "Join Audio" ONCE to trigger the modal,
+            # then immediately check the Computer Audio modal again!
+            if not clicked_modal and need_join:
                 toolbar_selectors = [
                     "button:has-text('Join Audio')",
                     "button[aria-label*='Join Audio' i]",
                 ]
-                for tb_sel in (toolbar_selectors if need_join else []):
+                for tb_sel in toolbar_selectors:
                     try:
                         btn = self.page.locator(tb_sel).first
                         if btn.is_visible(timeout=250):
                             btn.click()
                             logger.info(f"Clicked Zoom toolbar Join Audio button: {tb_sel}")
-                            time.sleep(1.0)
+                            time.sleep(0.8)
+                            _click_computer_audio_modal()
                             break
                     except Exception:
                         pass
@@ -583,15 +587,47 @@ class ZoomStandaloneBot:
         self._left_ui_once = True
         try:
             self.page.mouse.move(640, 680)
-            time.sleep(0.15)
-            leave_btn = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn").first
-            if leave_btn.is_visible(timeout=1200):
+            time.sleep(0.35)
+            leave_clicked = False
+            try:
+                leave_btn = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn").first
+                leave_btn.wait_for(state="visible", timeout=1500)
                 leave_btn.click(timeout=1200)
-                time.sleep(0.35)
-                confirm_btn = self.page.locator("button:has-text('Leave Meeting'), button[aria-label*='Leave Meeting' i]").first
-                if confirm_btn.is_visible(timeout=1200):
+                leave_clicked = True
+            except Exception:
+                try:
+                    leave_clicked = bool(self.page.evaluate("""() => {
+                        for (const b of document.querySelectorAll("button, [role='button']")) {
+                            const t = (b.innerText || "").trim().toLowerCase();
+                            const l = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                            if (t === "leave" || l === "leave" || l.includes("leave meeting") || l.includes("leave breakout")) {
+                                b.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""))
+                except Exception:
+                    pass
+
+            if leave_clicked:
+                time.sleep(0.4)
+                try:
+                    confirm_btn = self.page.locator("button:has-text('Leave Meeting'), button[aria-label*='Leave Meeting' i]").first
+                    confirm_btn.wait_for(state="visible", timeout=1500)
                     confirm_btn.click(timeout=1200)
-                    time.sleep(0.5)
+                except Exception:
+                    try:
+                        self.page.evaluate("""() => {
+                            for (const b of document.querySelectorAll("button, [role='button']")) {
+                                const t = (b.innerText || "").trim().toLowerCase();
+                                if (t === "leave meeting") { b.click(); return true; }
+                            }
+                            return false;
+                        }""")
+                    except Exception:
+                        pass
+                time.sleep(0.6)
                 logger.info("Clicked Zoom UI 'Leave Meeting' cleanly.")
         except Exception as e:
             logger.debug(f"Zoom UI Leave click note: {e}")
@@ -648,7 +684,7 @@ class ZoomStandaloneBot:
                                 logger.warning(f"[BrowserAudio] expose_function note: {exp_err}")
 
                         # Log any Zoom WebAudio errors in console for visibility
-                        self.page.on("console", lambda msg: logger.debug(f"[Browser:{msg.type}] {msg.text}") if "audiomixer" in msg.text.lower() or msg.type == "error" else None)
+                        self.page.on("console", lambda msg: logger.warning(f"[Browser:{msg.type}] {msg.text}") if ("audiomixer" in msg.text.lower() or "cruz" in msg.text.lower() or msg.type == "error") else None)
 
                         # Stealth + 48kHz OS-Rate WebAudio Mixer Bridge
                         self.page.add_init_script("""
@@ -1143,7 +1179,10 @@ class ZoomStandaloneBot:
                                     if not self.is_running or not self.page or self.page.is_closed():
                                         need_rejoin = self.is_running and not intentional_exit
                                         break
-                                    self._ensure_audio_joined_and_unmuted(allow_join=False)
+                                    for _bc_try in range(3):
+                                        if self._ensure_audio_joined_and_unmuted(allow_join=True):
+                                            break
+                                        time.sleep(0.8)
                                     b64_pcm, srate = data
                                     res = self.page.evaluate("([b, s]) => window.playPcmIntoZoom(b, s)", [b64_pcm, srate])
                                     logger.info(f"[AudioBroadcast] Injected into Zoom WebRTC -> {res}")
@@ -2074,7 +2113,7 @@ def main():
                 logger.info(f"[Wake] Name heard but not treated as a question: '{text}'")
         if is_explicit or is_continuation:
             q_low = re.sub(r"[^\w\s]", "", queued_text.lower()).strip()
-            if q_low and last_queued_query[0] and (now_t - last_queued_query[1] < 3.0) and difflib.SequenceMatcher(None, q_low, last_queued_query[0]).ratio() >= 0.85:
+            if q_low and last_queued_query[0] and (now_t - last_queued_query[1] < 3.0) and len(q_low) <= len(last_queued_query[0]) + 5 and difflib.SequenceMatcher(None, q_low, last_queued_query[0]).ratio() >= 0.85:
                 logger.info(f"[QA Dedup] Skipped parallel Room Mic/Loopback duplicate: '{queued_text}'")
                 return
             last_queued_query[0] = q_low
