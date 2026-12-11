@@ -63,7 +63,8 @@ class ZoomStandaloneBot:
         bot_name: str = "Cruz Scribe",
         on_connect: Optional[Callable] = None,
         on_disconnect: Optional[Callable] = None,
-        on_participants_callback: Optional[Callable] = None
+        on_participants_callback: Optional[Callable] = None,
+        on_remote_audio: Optional[Callable[[bytes], None]] = None
     ):
         self.meeting_id = meeting_id.replace(" ", "").replace("-", "")
         self.passcode = passcode
@@ -71,6 +72,7 @@ class ZoomStandaloneBot:
         self.on_connect = on_connect
         self.on_disconnect = on_disconnect
         self.on_participants_callback = on_participants_callback
+        self.on_remote_audio = on_remote_audio
 
         self.is_connected = False
         self.is_running = False
@@ -90,6 +92,15 @@ class ZoomStandaloneBot:
         self.is_running = True
         self._thread = threading.Thread(target=self._run_browser, daemon=True)
         self._thread.start()
+
+    def _handle_browser_audio_b64(self, b64_pcm: str):
+        """Receives 16kHz mono int16 PCM from in-browser WebRTC/WebAudio capture."""
+        if not self.on_remote_audio or not b64_pcm:
+            return
+        try:
+            self.on_remote_audio(base64.b64decode(b64_pcm))
+        except Exception as e:
+            logger.debug(f"Browser audio decode note: {e}")
 
     def stop(self):
         # Run once: stop() is called from the STOP handler and again from the shutdown block.
@@ -501,6 +512,53 @@ class ZoomStandaloneBot:
         except Exception:
             return False
 
+    def _handle_breakout_room_ui(self, page_text: str = "") -> str:
+        """Auto-accepts Zoom Breakout Room invite modals and detects room transitions.
+        Returns 'joined_modal', 'transitioning', or 'idle'. Must run on browser thread."""
+        if not self.page or self.page.is_closed():
+            return "idle"
+        try:
+            low = (page_text or "").lower()
+            if any(k in low for k in (
+                "joining breakout", "moving you to", "returning to main session",
+                "leaving breakout", "breakout room is closing",
+            )):
+                return "transitioning"
+
+            clicked = self.page.evaluate("""() => {
+                // 1. Check Breakout Room invitation modal / dialog
+                const dialogs = document.querySelectorAll(".zm-modal, [role='dialog'], [class*='breakout' i], [class*='modal' i]");
+                for (const dlg of dialogs) {
+                    const dtxt = (dlg.innerText || "").toLowerCase();
+                    if (!dtxt.includes("breakout")) continue;
+                    const btns = dlg.querySelectorAll("button, [role='button']");
+                    for (const b of btns) {
+                        const btxt = (b.innerText || "").trim().toLowerCase();
+                        const blbl = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                        if (btxt === "join" || btxt.includes("join breakout") || blbl.includes("join breakout")) {
+                            if (!b.disabled && b.offsetParent !== null) {
+                                b.click();
+                                return "joined_modal";
+                            }
+                        }
+                    }
+                }
+                // 2. Fallback: standalone Join Breakout Room button if popup collapsed
+                const allBtns = document.querySelectorAll("button, [role='button']");
+                for (const b of allBtns) {
+                    const btxt = (b.innerText || "").trim().toLowerCase();
+                    const blbl = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                    if ((btxt === "join breakout room" || blbl === "join breakout room") && !b.disabled && b.offsetParent !== null) {
+                        b.click();
+                        return "joined_modal";
+                    }
+                }
+                return "idle";
+            }""")
+            return clicked or "idle"
+        except Exception:
+            return "idle"
+
     def _run_browser(self):
         intentional_exit = False
         rejoin_attempts = 0
@@ -546,6 +604,11 @@ class ZoomStandaloneBot:
                         except Exception:
                             pass
                         self.page = self.context.new_page()
+                        if self.on_remote_audio:
+                            try:
+                                self.page.expose_function("_cruzPushRemoteAudio", self._handle_browser_audio_b64)
+                            except Exception as exp_err:
+                                logger.warning(f"[BrowserAudio] expose_function note: {exp_err}")
 
                         # Log any Zoom WebAudio errors in console for visibility
                         self.page.on("console", lambda msg: logger.debug(f"[Browser:{msg.type}] {msg.text}") if "audiomixer" in msg.text.lower() or msg.type == "error" else None)
@@ -577,23 +640,112 @@ class ZoomStandaloneBot:
                                 };
                             }
 
-                            // 2. Native-Rate WebAudio Multi-Destination Mixer + Track Consumer Tracking
+                            // 2. Native-Rate WebAudio Multi-Destination Mixer + Track Consumer Tracking + Remote Capture
                             window._zoomAudioCtx = null;
                             window._zoomAudioDests = [];
                             window._activeSources = [];
                             window._zoomAnalyser = null;
                             window._zoomRtcSenders = [];
                             window._zoomConsumedTracks = 0;
+                            window._cruzRtcRemoteCount = 0;
+                            window._cruzTapMap = new WeakMap();
+
+                            function _cruzGetTapForCtx(ctx) {
+                                if (!ctx) return null;
+                                if (window._cruzTapMap.has(ctx)) return window._cruzTapMap.get(ctx);
+                                try {
+                                    const tapGain = ctx.createGain();
+                                    tapGain.gain.value = 1.0;
+                                    const proc = ctx.createScriptProcessor(4096, 1, 1);
+                                    const muteSink = ctx.createGain();
+                                    muteSink.gain.value = 0.0;
+                                    muteSink._cruzInternalSink = true;
+                                    proc._cruzInternalSink = true;
+
+                                    let acc = [];
+                                    proc.onaudioprocess = (ev) => {
+                                        if (typeof window._cruzPushRemoteAudio !== "function") return;
+                                        const inp = ev.inputBuffer.getChannelData(0);
+                                        const sr = ctx.sampleRate || 48000;
+                                        const ratio = sr / 16000;
+                                        for (let i = 0; i < inp.length; i += ratio) {
+                                            const idx = Math.floor(i);
+                                            const s = Math.max(-1, Math.min(1, inp[idx] || 0));
+                                            acc.push(s < 0 ? s * 0x8000 : s * 0x7FFF);
+                                        }
+                                        while (acc.length >= 1024) {
+                                            const chunk = new Int16Array(acc.splice(0, 1024));
+                                            const u8 = new Uint8Array(chunk.buffer);
+                                            let bin = "";
+                                            for (let j = 0; j < u8.length; j++) bin += String.fromCharCode(u8[j]);
+                                            try { window._cruzPushRemoteAudio(btoa(bin)); } catch(_) {}
+                                        }
+                                    };
+                                    tapGain.connect(proc);
+                                    proc.connect(muteSink);
+                                    muteSink.connect(ctx.destination);
+                                    window._cruzTapMap.set(ctx, tapGain);
+                                    return tapGain;
+                                } catch (e) {
+                                    return null;
+                                }
+                            }
+
+                            function _cruzAttachRemoteTrack(track) {
+                                if (!track || track.kind !== "audio" || track._cruzCaptured) return;
+                                track._cruzCaptured = true;
+                                window._cruzRtcRemoteCount += 1;
+                                try {
+                                    if (!window._zoomAudioCtx) {
+                                        window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                                    }
+                                    if (window._zoomAudioCtx.state === "suspended") {
+                                        window._zoomAudioCtx.resume().catch(() => {});
+                                    }
+                                    const ms = new MediaStream([track]);
+                                    const src = window._zoomAudioCtx.createMediaStreamSource(ms);
+                                    const tap = _cruzGetTapForCtx(window._zoomAudioCtx);
+                                    if (tap) src.connect(tap);
+                                } catch(_) {}
+                            }
 
                             // Monitor whether Zoom actually attaches our track to RTCPeerConnection or AudioContext
                             if (window.RTCPeerConnection) {
-                                const origAddTrack = RTCPeerConnection.prototype.addTrack;
-                                RTCPeerConnection.prototype.addTrack = function(track, ...streams) {
+                                const OrigRTC = window.RTCPeerConnection;
+                                const origAddTrack = OrigRTC.prototype.addTrack;
+                                OrigRTC.prototype.addTrack = function(track, ...streams) {
                                     if (track && track.kind === "audio") {
                                         window._zoomConsumedTracks += 1;
                                         window._zoomRtcSenders.push(this);
                                     }
+                                    if (!this._cruzTrackHooked) {
+                                        this._cruzTrackHooked = true;
+                                        this.addEventListener("track", (ev) => {
+                                            if (ev && ev.track && ev.track.kind === "audio") _cruzAttachRemoteTrack(ev.track);
+                                        });
+                                    }
                                     return origAddTrack.apply(this, [track, ...streams]);
+                                };
+                                window.RTCPeerConnection = function(...args) {
+                                    const pc = new OrigRTC(...args);
+                                    pc._cruzTrackHooked = true;
+                                    pc.addEventListener("track", (ev) => {
+                                        if (ev && ev.track && ev.track.kind === "audio") _cruzAttachRemoteTrack(ev.track);
+                                    });
+                                    return pc;
+                                };
+                                window.RTCPeerConnection.prototype = OrigRTC.prototype;
+                            }
+                            if (window.AudioNode && window.AudioNode.prototype.connect) {
+                                const origConnect = AudioNode.prototype.connect;
+                                AudioNode.prototype.connect = function(dest, ...rest) {
+                                    try {
+                                        if (dest && this.context && dest === this.context.destination && !this._cruzInternalSink && window._cruzRtcRemoteCount === 0) {
+                                            const tap = _cruzGetTapForCtx(this.context);
+                                            if (tap && this !== tap) origConnect.call(this, tap);
+                                        }
+                                    } catch(_) {}
+                                    return origConnect.apply(this, [dest, ...rest]);
                                 };
                             }
                             if (window.AudioContext) {
@@ -855,6 +1007,8 @@ class ZoomStandaloneBot:
                         last_spk_check = 0
                         last_end_check = 0
                         disconnect_banner_since = 0.0
+                        in_breakout_transition = False
+                        breakout_transition_since = 0.0
                         while self.is_running:
                             if not self.page or self.page.is_closed():
                                 logger.warning("[AutoRejoin] Zoom browser page closed unexpectedly.")
@@ -870,7 +1024,7 @@ class ZoomStandaloneBot:
                                 last_part_check = now_t
                                 self._scan_participants()
 
-                            if now_t - last_end_check > 2.0:
+                            if now_t - last_end_check > 1.5:
                                 last_end_check = now_t
                                 try:
                                     page_text = self.page.inner_text("body").lower()
@@ -878,7 +1032,32 @@ class ZoomStandaloneBot:
                                         logger.info("Meeting ended by host.")
                                         intentional_exit = True
                                         break
-                                    net_drop = any(
+
+                                    bo_state = self._handle_breakout_room_ui(page_text)
+                                    if bo_state == "joined_modal":
+                                        logger.info("[Breakout] Auto-accepted Breakout Room invitation! Transitioning...")
+                                        in_breakout_transition = True
+                                        breakout_transition_since = now_t
+                                        disconnect_banner_since = 0.0
+                                    elif bo_state == "transitioning":
+                                        if not in_breakout_transition:
+                                            logger.info("[Breakout] Room transition detected; pausing disconnect guard.")
+                                            breakout_transition_since = now_t
+                                        in_breakout_transition = True
+                                        disconnect_banner_since = 0.0
+                                    elif in_breakout_transition and (now_t - breakout_transition_since >= 3.0):
+                                        in_breakout_transition = False
+                                        logger.info("[Breakout] Room transition complete — re-syncing audio & participants...")
+                                        for bo_try in range(4):
+                                            if self._ensure_audio_joined_and_unmuted(allow_join=(bo_try == 0)):
+                                                break
+                                            time.sleep(0.8)
+                                        with self._speaker_lock:
+                                            self._speaker_timeline.clear()
+                                            self._latest_active_speaker = None
+                                        self._scan_participants()
+
+                                    net_drop = (not in_breakout_transition) and any(
                                         msg in page_text
                                         for msg in (
                                             "lost connection",
@@ -1590,8 +1769,8 @@ def main():
                     pending_text[0] = final_query
                     continue
 
-                # Check reply cooldown
-                if time.time() < last_bot_reply_end[0] + 1.2:
+                # Check reply cooldown (only suppress utterances spoken right around/after the previous reply ended, never pre-queued questions)
+                if q_epoch >= (last_bot_reply_end[0] - 0.5) and time.time() < last_bot_reply_end[0] + 1.2:
                     continue
 
                 # Attach the previous question when a follow-up is just a short detail/elaboration request ("In detail.")
@@ -1875,10 +2054,12 @@ def main():
             except Exception:
                 pass
         return []
+    use_browser_audio = os.getenv("BROWSER_WEBRTC_AUDIO", "true").strip().lower() in ("1", "true", "yes", "on")
     listener = DualAudioListener(
         on_transcript_callback=on_transcript,
         speaker_resolver=resolve_speaker,
-        participants_provider=get_participants
+        participants_provider=get_participants,
+        use_browser_audio=use_browser_audio
     )
     listener_ref[0] = listener
 
@@ -1928,7 +2109,8 @@ def main():
         bot_name=args.bot_name,
         on_connect=on_admitted,
         on_disconnect=on_disconnected,
-        on_participants_callback=on_participants_update
+        on_participants_callback=on_participants_update,
+        on_remote_audio=(listener.push_remote_pcm if use_browser_audio else None)
     )
     bot_ref[0] = bot
 
@@ -1962,8 +2144,8 @@ def main():
                 break
         listener.wait_until_stopped(timeout=20.0)
         # Do not exit until the final sheet sync has finished (it runs on the browser thread).
-        if not disconnect_done.wait(timeout=30.0):
-            logger.error("Final sheet sync did not finish within 30 s; exiting anyway.")
+        if not disconnect_done.wait(timeout=45.0):
+            logger.error("Final sheet sync did not finish within 45 s; exiting anyway.")
 
 if __name__ == "__main__":
     main()

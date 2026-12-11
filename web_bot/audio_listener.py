@@ -75,7 +75,8 @@ class DualAudioListener:
         self,
         on_transcript_callback,
         speaker_resolver=None,
-        participants_provider=None
+        participants_provider=None,
+        use_browser_audio: bool = False
     ):
         self.groq_rate_limiter = STTRateLimiter(max_per_minute=20, min_interval_seconds=1.2)
         self.gemini_rate_limiter = STTRateLimiter(max_per_minute=15, min_interval_seconds=0.8)
@@ -106,6 +107,8 @@ class DualAudioListener:
         self._lb_resampler = None
         self._lb_rate = 16000
         self._lb_channels = 2
+        self.use_browser_audio = use_browser_audio
+        self._browser_pcm_buf = bytearray()
 
         gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         self.gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
@@ -119,6 +122,17 @@ class DualAudioListener:
         self.deepgram_key = os.getenv("DEEPGRAM_API_KEY")
         self._deepgram_cooldown_until = 0.0
 
+
+    def push_remote_pcm(self, pcm_bytes: bytes):
+        """Feed 16kHz mono int16 PCM directly from the browser's WebRTC remote audio tracks."""
+        if not self.is_listening or not pcm_bytes:
+            return
+        self._browser_pcm_buf.extend(pcm_bytes)
+        frame_bytes = CHUNK_FRAMES * 2
+        while len(self._browser_pcm_buf) >= frame_bytes:
+            chunk = bytes(self._browser_pcm_buf[:frame_bytes])
+            del self._browser_pcm_buf[:frame_bytes]
+            self.audio_queue.put(("loopback", chunk))
 
     def set_bot_speaking(self, speaking: bool):
         self.is_bot_speaking = speaking
@@ -213,41 +227,44 @@ class DualAudioListener:
         except Exception as e:
             logger.error(f"Failed to open mic stream: {e}")
 
-        try:
-            default_loopback = self._pyaudio_instance.get_default_wasapi_loopback()
-            if default_loopback:
-                lb_rate = int(default_loopback["defaultSampleRate"])
-                lb_channels = int(default_loopback["maxInputChannels"])
-                self._lb_rate = lb_rate
-                self._lb_channels = lb_channels
+        if self.use_browser_audio:
+            logger.info("Remote audio mode: In-Browser WebRTC capture active (isolated to bot's current Zoom room).")
+        else:
+            try:
+                default_loopback = self._pyaudio_instance.get_default_wasapi_loopback()
+                if default_loopback:
+                    lb_rate = int(default_loopback["defaultSampleRate"])
+                    lb_channels = int(default_loopback["maxInputChannels"])
+                    self._lb_rate = lb_rate
+                    self._lb_channels = lb_channels
 
-                try:
-                    import av
-                    self._lb_resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
-                    logger.info(f"Initialized high-fidelity PyAV AudioResampler: {lb_rate}Hz ({lb_channels}ch) -> {SAMPLE_RATE}Hz mono.")
-                except Exception as res_err:
-                    logger.warning(f"PyAV resampler init notice: {res_err}")
-                    self._lb_resampler = None
+                    try:
+                        import av
+                        self._lb_resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+                        logger.info(f"Initialized high-fidelity PyAV AudioResampler: {lb_rate}Hz ({lb_channels}ch) -> {SAMPLE_RATE}Hz mono.")
+                    except Exception as res_err:
+                        logger.warning(f"PyAV resampler init notice: {res_err}")
+                        self._lb_resampler = None
 
-                def lb_callback(in_data, frame_count, time_info, status):
-                    if self.is_listening:
-                        self.audio_queue.put(("loopback_raw", in_data))
-                    return (None, pyaudio.paContinue)
+                    def lb_callback(in_data, frame_count, time_info, status):
+                        if self.is_listening:
+                            self.audio_queue.put(("loopback_raw", in_data))
+                        return (None, pyaudio.paContinue)
 
-                self._loopback_stream = self._pyaudio_instance.open(
-                    format=pyaudio.paInt16,
-                    channels=lb_channels,
-                    rate=lb_rate,
-                    input=True,
-                    input_device_index=default_loopback["index"],
-                    frames_per_buffer=CHUNK_FRAMES,
-                    stream_callback=lb_callback
-                )
-                logger.info(f"Loopback stream opened on {default_loopback['name']} ({lb_rate}Hz, {lb_channels}ch).")
-            else:
-                logger.warning("No loopback device found; remote audio will rely on fallback.")
-        except Exception as e:
-            logger.error(f"Failed to open loopback stream: {e}")
+                    self._loopback_stream = self._pyaudio_instance.open(
+                        format=pyaudio.paInt16,
+                        channels=lb_channels,
+                        rate=lb_rate,
+                        input=True,
+                        input_device_index=default_loopback["index"],
+                        frames_per_buffer=CHUNK_FRAMES,
+                        stream_callback=lb_callback
+                    )
+                    logger.info(f"Loopback stream opened on {default_loopback['name']} ({lb_rate}Hz, {lb_channels}ch).")
+                else:
+                    logger.warning("No loopback device found; remote audio will rely on fallback.")
+            except Exception as e:
+                logger.error(f"Failed to open loopback stream: {e}")
 
     def _resample_loopback_chunk(self, raw_bytes: bytes) -> bytes:
         """Converts raw loopback audio (e.g. 48kHz stereo) into pristine 16kHz mono without metallic aliasing."""
@@ -821,7 +838,12 @@ class DualAudioListener:
                     "kya", "hai", "tha", "thi", "the", "mein", "ko", "ki", "ka", "ke", "se",
                     "aur", "ye", "yeh", "wo", "woh", "batao", "suno", "nahi", "karo", "karna",
                     "bhi", "toh", "ab", "kuch", "baat", "chalo", "kyu", "kyun", "kaun", "kahan",
-                    "kab", "kaise", "theek", "haan", "mat", "dena", "do"
+                    "kab", "kaise", "theek", "haan", "mat", "dena", "do",
+                    "main", "hum", "tum", "aap", "hoon", "ho", "raha", "rahi", "rahe",
+                    "de", "diya", "le", "liya", "kar", "gaya", "gayi", "gaye", "hua", "hui", "hue",
+                    "ruko", "dekho", "bhejo", "bolo", "chahiye", "sakte", "sakta", "sakti",
+                    "usko", "usako", "isko", "isako", "tumko", "tumako", "mujhe", "hamein",
+                    "mere", "tere", "apne", "bhai", "yaar", "yar"
                 }
                 tokens_in_clean = set(re.findall(r"\b[a-zA-Z]{1,12}\b", clean.lower()))
                 if not (tokens_in_clean & sentence_words):
@@ -1171,8 +1193,12 @@ class DualAudioListener:
                     text = self._transcribe_with_whisper(pcm_bytes)
 
                 # Very short lines are often noise. Keep them only when Deepgram is confident.
-                # Hindi short replies often score lower, so use a lower bar for lines written in Devanagari.
-                short_min = 0.4 if re.search(r"[ऀ-ॿ]", text) else DEEPGRAM_SHORT_MIN_CONF
+                # Hindi short replies often score lower; wake-word callouts ("Cruz", "Hey Cruz") must rarely be dropped.
+                is_wake_short = bool(re.search(r"\b(?:cruz|cruze|kruz|cruise|krush|scribe)\b", text, re.IGNORECASE))
+                if is_wake_short:
+                    short_min = 0.25
+                else:
+                    short_min = 0.4 if re.search(r"[ऀ-ॿ]", text) else DEEPGRAM_SHORT_MIN_CONF
                 if handled_by_deepgram and dg_conf is not None and len(text.split()) <= 2 and dg_conf < short_min:
                     logger.info(f"Dropped low-confidence short line ({dg_conf:.2f}): '{text}'")
                     continue

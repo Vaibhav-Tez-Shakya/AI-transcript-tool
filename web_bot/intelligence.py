@@ -618,7 +618,7 @@ def answer_question(
                     model=GEMINI_QA_MODEL,
                     contents=user_prompt,
                     config=cfg,
-                ).result(timeout=5.0)
+                ).result(timeout=3.5)
             finally:
                 _gem_ex.shutdown(wait=False)
             if resp and resp.text:
@@ -629,7 +629,7 @@ def answer_question(
                 logger.info("[Intelligence] Gemini returned an empty answer. Trying Groq.")
         except FuturesTimeoutError:
             _gemini_qa_cooldown_until = time.time() + 60.0
-            logger.warning("Gemini Q&A timed out (>5.0s); cooling down 60s and falling back to Groq.")
+            logger.warning("Gemini Q&A timed out (>3.5s); cooling down 60s and falling back to Groq.")
         except Exception as e:
             err_s = str(e)
             if any(code in err_s for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED")):

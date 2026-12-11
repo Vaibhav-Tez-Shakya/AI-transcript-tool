@@ -318,7 +318,7 @@ class CruzScribeApp:
                         proc.stdin.write("QUIT\n")
                         proc.stdin.flush()
                         proc.stdin.close()
-                    proc.wait(timeout=35.0)
+                    proc.wait(timeout=50.0)
                 except Exception:
                     try:
                         proc.terminate()
