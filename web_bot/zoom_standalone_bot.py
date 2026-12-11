@@ -851,12 +851,18 @@ class ZoomStandaloneBot:
                                         nativeStream = await origGetUserMedia({ audio: true });
                                     }
                                 }
-                                const nativeTrack = nativeStream.getAudioTracks()[0];
+                                const nativeTracks = nativeStream.getAudioTracks();
+                                if (!nativeTracks || nativeTracks.length === 0) {
+                                    return nativeStream;
+                                }
+                                const nativeTrack = nativeTracks[0];
                                 const nativeSettings = nativeTrack ? nativeTrack.getSettings() : { deviceId: "default", channelCount: 1 };
 
                                 try {
                                     if (!window._zoomAudioCtx) {
                                         window._zoomAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                                    }
+                                    if (!window._zoomAnalyser) {
                                         window._zoomAnalyser = window._zoomAudioCtx.createAnalyser();
                                         window._zoomAnalyser.fftSize = 256;
                                     }
@@ -868,7 +874,9 @@ class ZoomStandaloneBot:
                                     const dest = window._zoomAudioCtx.createMediaStreamDestination();
                                     const micSource = window._zoomAudioCtx.createMediaStreamSource(nativeStream);
                                     micSource.connect(dest);
-                                    micSource.connect(window._zoomAnalyser);
+                                    if (window._zoomAnalyser) {
+                                        try { micSource.connect(window._zoomAnalyser); } catch(_) {}
+                                    }
 
                                     const outStream = dest.stream;
                                     const outTrack = outStream.getAudioTracks()[0];
@@ -1047,7 +1055,10 @@ class ZoomStandaloneBot:
                             time.sleep(0.8)
 
                         if not in_meeting:
-                            logger.error("Timed out waiting for host admission.")
+                            if self.is_running:
+                                logger.error("Timed out waiting for host admission.")
+                            else:
+                                logger.info("Cancelled while waiting for host admission.")
                             intentional_exit = True
                             self.stop()
                             return
