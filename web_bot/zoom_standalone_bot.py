@@ -559,6 +559,23 @@ class ZoomStandaloneBot:
         except Exception:
             return "idle"
 
+    def _leave_zoom_ui(self):
+        """Clicks Zoom UI 'Leave' -> 'Leave Meeting' so the bot exits immediately instead of lingering as a ghost."""
+        if not self.page or self.page.is_closed():
+            return
+        try:
+            leave_btn = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn").first
+            if leave_btn.is_visible(timeout=800):
+                leave_btn.click(timeout=800)
+                time.sleep(0.3)
+                confirm_btn = self.page.locator("button:has-text('Leave Meeting'), button[aria-label*='Leave Meeting' i]").first
+                if confirm_btn.is_visible(timeout=800):
+                    confirm_btn.click(timeout=800)
+                    time.sleep(0.5)
+                logger.info("Clicked Zoom UI 'Leave Meeting' cleanly.")
+        except Exception as e:
+            logger.debug(f"Zoom UI Leave click note: {e}")
+
     def _run_browser(self):
         intentional_exit = False
         rejoin_attempts = 0
@@ -710,31 +727,39 @@ class ZoomStandaloneBot:
                             }
 
                             // Monitor whether Zoom actually attaches our track to RTCPeerConnection or AudioContext
+                            // Keep window.RTCPeerConnection constructor 100% native so static methods (e.g. generateCertificate) never break!
                             if (window.RTCPeerConnection) {
-                                const OrigRTC = window.RTCPeerConnection;
-                                const origAddTrack = OrigRTC.prototype.addTrack;
-                                OrigRTC.prototype.addTrack = function(track, ...streams) {
-                                    if (track && track.kind === "audio") {
-                                        window._zoomConsumedTracks += 1;
-                                        window._zoomRtcSenders.push(this);
-                                    }
-                                    if (!this._cruzTrackHooked) {
-                                        this._cruzTrackHooked = true;
-                                        this.addEventListener("track", (ev) => {
-                                            if (ev && ev.track && ev.track.kind === "audio") _cruzAttachRemoteTrack(ev.track);
-                                        });
-                                    }
-                                    return origAddTrack.apply(this, [track, ...streams]);
-                                };
-                                window.RTCPeerConnection = function(...args) {
-                                    const pc = new OrigRTC(...args);
+                                const rtcProto = window.RTCPeerConnection.prototype;
+                                function _hookPcTracks(pc) {
+                                    if (!pc || pc._cruzTrackHooked) return;
                                     pc._cruzTrackHooked = true;
                                     pc.addEventListener("track", (ev) => {
                                         if (ev && ev.track && ev.track.kind === "audio") _cruzAttachRemoteTrack(ev.track);
                                     });
-                                    return pc;
+                                    try {
+                                        if (typeof pc.getReceivers === "function") {
+                                            for (const r of pc.getReceivers()) {
+                                                if (r && r.track && r.track.kind === "audio") _cruzAttachRemoteTrack(r.track);
+                                            }
+                                        }
+                                    } catch(_) {}
+                                }
+                                const origAddTrack = rtcProto.addTrack;
+                                rtcProto.addTrack = function(track, ...streams) {
+                                    if (track && track.kind === "audio") {
+                                        window._zoomConsumedTracks += 1;
+                                        window._zoomRtcSenders.push(this);
+                                    }
+                                    _hookPcTracks(this);
+                                    return origAddTrack.apply(this, [track, ...streams]);
                                 };
-                                window.RTCPeerConnection.prototype = OrigRTC.prototype;
+                                const origSetRemote = rtcProto.setRemoteDescription;
+                                if (origSetRemote) {
+                                    rtcProto.setRemoteDescription = function(desc) {
+                                        _hookPcTracks(this);
+                                        return origSetRemote.call(this, desc);
+                                    };
+                                }
                             }
                             if (window.AudioNode && window.AudioNode.prototype.connect) {
                                 const origConnect = AudioNode.prototype.connect;
@@ -1083,6 +1108,7 @@ class ZoomStandaloneBot:
                                 action, data = self.action_queue.get(timeout=0.2)
                                 if action == "STOP":
                                     intentional_exit = True
+                                    self._leave_zoom_ui()
                                     break
                                 elif action == "STOP_AUDIO":
                                     if not self.is_running or not self.page or self.page.is_closed():
