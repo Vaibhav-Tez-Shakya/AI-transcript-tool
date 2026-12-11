@@ -439,8 +439,18 @@ class ZoomStandaloneBot:
             return False
         try:
             # Wake Zoom bottom toolbar if auto-hidden
-            self.page.mouse.move(400, 350)
+            self.page.mouse.move(400, 680)
             time.sleep(0.2)
+
+            live_dests = 0
+            try:
+                live_dests = int(self.page.evaluate(
+                    "() => (window._zoomAudioDests || []).filter(d => d && d.stream && d.stream.getAudioTracks()[0] && d.stream.getAudioTracks()[0].readyState === 'live').length"
+                ) or 0)
+            except Exception:
+                pass
+
+            need_join = allow_join or (live_dests == 0)
 
             # 1. First priority: If a modal popup with "Join Audio by Computer" is visible,
             # click it ONCE and wait for WebRTC audio peer connection to establish cleanly.
@@ -453,7 +463,7 @@ class ZoomStandaloneBot:
                 "button.join-audio-by-voip",
             ]
             clicked_modal = False
-            for m_sel in (modal_selectors if allow_join else []):
+            for m_sel in (modal_selectors if need_join else []):
                 try:
                     btn = self.page.locator(m_sel).first
                     if btn.is_visible(timeout=250):
@@ -471,7 +481,7 @@ class ZoomStandaloneBot:
                     "button:has-text('Join Audio')",
                     "button[aria-label*='Join Audio' i]",
                 ]
-                for tb_sel in (toolbar_selectors if allow_join else []):
+                for tb_sel in (toolbar_selectors if need_join else []):
                     try:
                         btn = self.page.locator(tb_sel).first
                         if btn.is_visible(timeout=250):
@@ -505,10 +515,15 @@ class ZoomStandaloneBot:
                 }
                 return "unknown";
             }""")
+            try:
+                live_dests = int(self.page.evaluate(
+                    "() => (window._zoomAudioDests || []).filter(d => d && d.stream && d.stream.getAudioTracks()[0] && d.stream.getAudioTracks()[0].readyState === 'live').length"
+                ) or 0)
+            except Exception:
+                pass
             if state == "unmuted_click":
-                logger.info("Cruz Scribe microphone unmuted in Zoom UI!")
-                return True
-            return state == "already_unmuted"
+                logger.info(f"Cruz Scribe microphone unmuted in Zoom UI! (liveDests={live_dests})")
+            return (state in ("unmuted_click", "already_unmuted")) and (live_dests >= 1)
         except Exception:
             return False
 
@@ -561,16 +576,21 @@ class ZoomStandaloneBot:
 
     def _leave_zoom_ui(self):
         """Clicks Zoom UI 'Leave' -> 'Leave Meeting' so the bot exits immediately instead of lingering as a ghost."""
+        if getattr(self, "_left_ui_once", False):
+            return
         if not self.page or self.page.is_closed():
             return
+        self._left_ui_once = True
         try:
+            self.page.mouse.move(640, 680)
+            time.sleep(0.15)
             leave_btn = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn").first
-            if leave_btn.is_visible(timeout=800):
-                leave_btn.click(timeout=800)
-                time.sleep(0.3)
+            if leave_btn.is_visible(timeout=1200):
+                leave_btn.click(timeout=1200)
+                time.sleep(0.35)
                 confirm_btn = self.page.locator("button:has-text('Leave Meeting'), button[aria-label*='Leave Meeting' i]").first
-                if confirm_btn.is_visible(timeout=800):
-                    confirm_btn.click(timeout=800)
+                if confirm_btn.is_visible(timeout=1200):
+                    confirm_btn.click(timeout=1200)
                     time.sleep(0.5)
                 logger.info("Clicked Zoom UI 'Leave Meeting' cleanly.")
         except Exception as e:
@@ -1080,6 +1100,7 @@ class ZoomStandaloneBot:
                                         with self._speaker_lock:
                                             self._speaker_timeline.clear()
                                             self._latest_active_speaker = None
+                                        self._last_part_reopen = 0.0
                                         self._scan_participants()
 
                                     net_drop = (not in_breakout_transition) and any(
@@ -1108,7 +1129,6 @@ class ZoomStandaloneBot:
                                 action, data = self.action_queue.get(timeout=0.2)
                                 if action == "STOP":
                                     intentional_exit = True
-                                    self._leave_zoom_ui()
                                     break
                                 elif action == "STOP_AUDIO":
                                     if not self.is_running or not self.page or self.page.is_closed():
@@ -1137,6 +1157,8 @@ class ZoomStandaloneBot:
                     if self.is_running and not intentional_exit:
                         need_rejoin = True
                 finally:
+                    if intentional_exit or not self.is_running:
+                        self._leave_zoom_ui()
                     self.is_connected = False
                     if self.browser:
                         try:
@@ -2029,8 +2051,11 @@ def main():
         if HOST_MIC_NAME:
             host_aliases.add(HOST_MIC_NAME)
         same_wake_spk = (spk == wake_speaker[0]) or (spk in host_aliases and wake_speaker[0] in host_aliases)
+        cont_words = re.findall(r"[a-zA-Z]+", text.lower())
+        has_cont_qword = any(w in {"what", "who", "why", "how", "when", "where", "which", "kya", "kaun", "kaise", "kab", "kahan", "kyun", "kyu", "detail", "explain", "batao", "elaborate"} for w in cont_words)
         is_continuation = (now_t < wake_active_until[0] and same_wake_spk
-                           and _has_question_or_command_intent(text) and len(text.strip().split()) >= 2
+                           and _has_question_or_command_intent(text)
+                           and (len(cont_words) >= 3 or (len(cont_words) >= 2 and has_cont_qword))
                            and not any(bad in text.lower().split() for bad in ("idiot", "stupid", "pagal", "crazy")))
         queued_text = text
         # Completing a held half-question: always stitch pending_text for the same speaker (even if the

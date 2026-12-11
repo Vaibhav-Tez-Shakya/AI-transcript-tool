@@ -339,9 +339,13 @@ class DualAudioListener:
             return False
         c_low = clean_text.lower().strip()
         words_c = {w.strip(".,?!'\"") for w in c_low.split() if len(w.strip(".,?!'\"")) >= 2}
+        c_bare = c_low.strip(".,?!'\"")
         with self._mic_lock:
             for m_epoch, m_text in self._recent_mic_texts:
-                if abs(onset_epoch - m_epoch) < 5.0:
+                dt = abs(onset_epoch - m_epoch)
+                if dt < 2.5 and len(c_bare) >= 3 and c_bare == m_text.strip(".,?!'\""):
+                    return True
+                if dt < 5.0:
                     if len(c_low) >= 6 and (c_low == m_text or (len(c_low) >= 10 and (c_low in m_text or m_text in c_low))):
                         return True
                     words_m = {w.strip(".,?!'\"") for w in m_text.split() if len(w.strip(".,?!'\"")) >= 3}
@@ -775,6 +779,7 @@ class DualAudioListener:
         # Normalize common technical acronym mishearings (e.g. QA)
         clean = re.sub(r"\b(?:queer|kia|cue\s*a)\s+part\b", "QA part", clean, flags=re.IGNORECASE)
         clean = re.sub(r"\bdoing\s+the\s+queer\b", "doing the QA", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\b[a-zA-Z]{0,2}([a-zA-Z]{2,5})\1{2,}[a-zA-Z]*\b", "", clean, flags=re.IGNORECASE)
         clean = re.sub(r"\s+", " ", clean).strip()
         if len(clean) < 2:
             return ""
@@ -915,27 +920,38 @@ class DualAudioListener:
             else:
                 lang_queries = [f"&language={dg_lang}"]
 
-            timeout_sec = float(os.getenv("DEEPGRAM_TIMEOUT_SEC", "5.0"))
+            timeout_sec = float(os.getenv("DEEPGRAM_TIMEOUT_SEC", "6.5"))
 
             def _has_foreign_script(s: str) -> bool:
                 # Same rule as the language/script filter: only Latin and Devanagari are allowed.
                 return any(ord(ch) > 127 and not ("ऀ" <= ch <= "ॿ") and ch not in "‘’“”–—…" for ch in s)
 
             def _dg_call(query: str) -> dict:
-                req = urllib.request.Request(
-                    url + query,
-                    data=wav_bytes,
-                    headers={
-                        "Authorization": f"Token {api_key.strip()}",
-                        "Content-Type": "audio/wav"
-                    },
-                    method="POST"
-                )
-                # Short timeout: if Deepgram is slow, Groq takes over quickly instead of stalling the line.
-                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                    if resp.status != 200:
-                        return {"text": "", "conf": None, "detected": ""}
-                    payload = json.loads(resp.read().decode("utf-8"))
+                last_err = None
+                for dg_try in range(2):
+                    try:
+                        req = urllib.request.Request(
+                            url + query,
+                            data=wav_bytes,
+                            headers={
+                                "Authorization": f"Token {api_key.strip()}",
+                                "Content-Type": "audio/wav"
+                            },
+                            method="POST"
+                        )
+                        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                            if resp.status != 200:
+                                return {"text": "", "conf": None, "detected": ""}
+                            payload = json.loads(resp.read().decode("utf-8"))
+                        break
+                    except Exception as dg_err:
+                        last_err = dg_err
+                        if dg_try == 0 and any(k in str(dg_err).lower() for k in ("timed out", "handshake", "reset", "eof", "temporarily")):
+                            continue
+                        raise
+                else:
+                    if last_err:
+                        raise last_err
                 channels = payload.get("results", {}).get("channels", [])
                 alts = channels[0].get("alternatives", []) if channels else []
                 if not alts:
