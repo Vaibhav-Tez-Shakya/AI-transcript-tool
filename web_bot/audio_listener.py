@@ -920,7 +920,11 @@ class DualAudioListener:
             else:
                 lang_queries = [f"&language={dg_lang}"]
 
-            timeout_sec = float(os.getenv("DEEPGRAM_TIMEOUT_SEC", "6.5"))
+            q_backlog = self.transcribe_queue.qsize()
+            if q_backlog >= 6 and len(lang_queries) > 1:
+                lang_queries = lang_queries[:1]
+            timeout_sec = 3.0 if q_backlog >= 3 else float(os.getenv("DEEPGRAM_TIMEOUT_SEC", "6.5"))
+            max_dg_tries = 1 if q_backlog >= 3 else 2
 
             def _has_foreign_script(s: str) -> bool:
                 # Same rule as the language/script filter: only Latin and Devanagari are allowed.
@@ -928,7 +932,7 @@ class DualAudioListener:
 
             def _dg_call(query: str) -> dict:
                 last_err = None
-                for dg_try in range(2):
+                for dg_try in range(max_dg_tries):
                     try:
                         req = urllib.request.Request(
                             url + query,

@@ -583,54 +583,73 @@ class ZoomStandaloneBot:
         if getattr(self, "_left_ui_once", False):
             return
         if not self.page or self.page.is_closed():
+            logger.info("[LeaveUI] Skipped: Zoom page already closed.")
             return
         self._left_ui_once = True
         try:
             self.page.mouse.move(640, 680)
             time.sleep(0.35)
-            leave_clicked = False
-            try:
-                leave_btn = self.page.locator("button:has-text('Leave'), button[aria-label*='Leave' i], .footer-button__leave-btn").first
-                leave_btn.wait_for(state="visible", timeout=1500)
-                leave_btn.click(timeout=1200)
-                leave_clicked = True
-            except Exception:
+
+            def _js_click_in_frames(js_code: str) -> bool:
+                targets = [self.page]
                 try:
-                    leave_clicked = bool(self.page.evaluate("""() => {
-                        for (const b of document.querySelectorAll("button, [role='button']")) {
-                            const t = (b.innerText || "").trim().toLowerCase();
-                            const l = (b.getAttribute("aria-label") || "").trim().toLowerCase();
-                            if (t === "leave" || l === "leave" || l.includes("leave meeting") || l.includes("leave breakout")) {
-                                b.click();
-                                return true;
-                            }
-                        }
-                        return false;
-                    }"""))
+                    for fr in self.page.frames:
+                        if fr not in targets:
+                            targets.append(fr)
                 except Exception:
                     pass
-
-            if leave_clicked:
-                time.sleep(0.4)
-                try:
-                    confirm_btn = self.page.locator("button:has-text('Leave Meeting'), button[aria-label*='Leave Meeting' i]").first
-                    confirm_btn.wait_for(state="visible", timeout=1500)
-                    confirm_btn.click(timeout=1200)
-                except Exception:
+                for tgt in targets:
                     try:
-                        self.page.evaluate("""() => {
-                            for (const b of document.querySelectorAll("button, [role='button']")) {
-                                const t = (b.innerText || "").trim().toLowerCase();
-                                if (t === "leave meeting") { b.click(); return true; }
-                            }
-                            return false;
-                        }""")
+                        if tgt.evaluate(js_code):
+                            return True
                     except Exception:
                         pass
-                time.sleep(0.6)
-                logger.info("Clicked Zoom UI 'Leave Meeting' cleanly.")
+                return False
+
+            leave_js = """() => {
+                for (const b of document.querySelectorAll("button, [role='button']")) {
+                    const t = (b.innerText || "").trim().toLowerCase();
+                    const l = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                    if (t === "leave" || t === "leave room" || l === "leave" || l.includes("leave meeting") || l.includes("leave breakout")) {
+                        b.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+            leave_clicked = False
+            for _ in range(5):
+                if _js_click_in_frames(leave_js):
+                    leave_clicked = True
+                    break
+                time.sleep(0.25)
+
+            if not leave_clicked:
+                logger.warning("[LeaveUI] Could not find 'Leave' button in Zoom UI.")
+                return
+
+            confirm_js = """() => {
+                for (const b of document.querySelectorAll("button, [role='button']")) {
+                    const t = (b.innerText || "").trim().toLowerCase();
+                    const l = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                    if (t === "leave meeting" || l === "leave meeting") {
+                        b.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+            confirm_clicked = False
+            for _ in range(6):
+                time.sleep(0.25)
+                if _js_click_in_frames(confirm_js):
+                    confirm_clicked = True
+                    break
+
+            time.sleep(0.8)
+            logger.info(f"[LeaveUI] Clicked Zoom UI Leave (leave={leave_clicked}, confirm_meeting={confirm_clicked}).")
         except Exception as e:
-            logger.debug(f"Zoom UI Leave click note: {e}")
+            logger.warning(f"[LeaveUI] Zoom UI Leave click error: {e}")
 
     def _run_browser(self):
         intentional_exit = False
@@ -1019,6 +1038,7 @@ class ZoomStandaloneBot:
                         logger.info("Join button clicked. Waiting for host admission...")
 
                         start_wait = time.time()
+                        last_wait_diag = start_wait
                         waiting_announced = False
                         connecting_announced = False
                         in_meeting = False
@@ -1040,6 +1060,11 @@ class ZoomStandaloneBot:
                                 elif is_connecting and not connecting_announced:
                                     logger.info("Connecting to Zoom meeting session... Please wait.")
                                     connecting_announced = True
+                                elif not is_waiting and not is_connecting and (time.time() - last_wait_diag >= 10.0):
+                                    last_wait_diag = time.time()
+                                    snippet = " ".join(body_txt.split())[:160]
+                                    if snippet:
+                                        logger.info(f"[Join Wait] Zoom screen text: '{snippet}'")
 
                                 has_leave = leave_loc.first.is_visible(timeout=300)
                                 has_audio = audio_loc.first.is_visible(timeout=300)
@@ -1245,10 +1270,11 @@ TRAILING_INCOMPLETE_WORDS = {
     "am", "is", "are", "was", "were", "be", "being", "been",
     "that", "to", "with", "because", "so", "and", "or", "but",
     "if", "about", "for", "from", "at", "by", "of", "in", "on", "as",
+    "between", "regarding", "among", "around", "during", "inside", "within", "after", "before", "since", "until",
     "currently", "actually", "basically", "like", "just", "my", "our",
     "your", "their", "his", "her", "its", "the", "a", "an", "this", "these", "those",
     "what", "who", "which", "how", "whose", "where", "tell", "discussing",
-    "ki", "aur", "ya", "toh", "me", "mein", "par", "pe", "se", "ko", "ke", "ka", "kya", "kyunki", "isliye", "bhi"
+    "ki", "aur", "ya", "toh", "me", "mein", "par", "pe", "se", "ko", "ke", "ka", "kya", "kyunki", "isliye", "bhi", "beech", "baare"
 }
 
 INCOMPLETE_PREAMBLES = (
@@ -1260,7 +1286,8 @@ INCOMPLETE_PREAMBLES = (
     "kya discuss hua", "can you tell", "could you tell", "was discussing",
     "were discussing", "discussed and", "and what", "give me a detailed description of",
     "detailed description of", "description of", "can you give me a description of",
-    "give me a summary of", "can you give me a summary of"
+    "give me a summary of", "can you give me a summary of",
+    "discussion between", "conversation between", "talk between", "talking about", "told you about"
 )
 
 BARE_GREETINGS = {
@@ -2103,8 +2130,10 @@ def main():
         same_wake_spk = (spk == wake_speaker[0]) or (spk in host_aliases and wake_speaker[0] in host_aliases)
         cont_words = re.findall(r"[a-zA-Z]+", text.lower())
         has_cont_qword = any(w in {"what", "who", "why", "how", "when", "where", "which", "kya", "kaun", "kaise", "kab", "kahan", "kyun", "kyu", "detail", "explain", "batao", "elaborate"} for w in cont_words)
+        is_audio_check_remark = any(w in {"aavaj", "awaz", "sunai", "sunaee"} for w in cont_words)
         is_continuation = (now_t < wake_active_until[0] and same_wake_spk
                            and _has_question_or_command_intent(text)
+                           and not is_audio_check_remark
                            and (len(cont_words) >= 3 or (len(cont_words) >= 2 and has_cont_qword))
                            and not any(bad in text.lower().split() for bad in ("idiot", "stupid", "pagal", "crazy")))
         queued_text = text

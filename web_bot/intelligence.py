@@ -527,10 +527,24 @@ def answer_question(
         else:
             break
 
-    # Include both the start of the meeting (first 15 lines) and recent ~3-5 mins (last 45 lines).
-    if len(dedup_history) > 45:
-        start_block = "Start of Meeting Context (earliest lines):\n" + "\n".join(dedup_history[:15]) + "\n\n"
-        history_text = start_block + "Recent Meeting Transcript Context:\n" + "\n".join(dedup_history[-45:])
+    # Send full transcript when <= 150 lines; for longer meetings send start + 4 middle blocks + recent lines
+    # (while SQLite search_context covers 100% of the meeting).
+    if len(dedup_history) > 150:
+        start_lines = dedup_history[:15]
+        recent_lines = dedup_history[-45:]
+        mid_pool = dedup_history[15:-45]
+        mid_blocks = []
+        if len(mid_pool) > 20:
+            for b_idx in range(4):
+                pos = int(b_idx * (len(mid_pool) - 5) / 3.0)
+                if mid_blocks:
+                    mid_blocks.append("...")
+                mid_blocks.extend(mid_pool[pos:pos + 5])
+        else:
+            mid_blocks = mid_pool
+        start_block = "Start of Meeting Context (earliest lines):\n" + "\n".join(start_lines) + "\n\n"
+        mid_block = ("Middle Meeting Context (sampled segments):\n" + "\n".join(mid_blocks) + "\n\n") if mid_blocks else ""
+        history_text = start_block + mid_block + "Recent Meeting Transcript Context:\n" + "\n".join(recent_lines)
     else:
         history_text = "\n".join(dedup_history) if dedup_history else "(No prior dialogue recorded yet.)"
     if roster:
@@ -576,9 +590,14 @@ def answer_question(
     if search_lines:
         search_lines = [l for l in search_lines if _useful_transcript_line(l.split(": ", 1)[-1])]
     if search_lines:
+        if len(search_lines) > 40:
+            step = len(search_lines) / 40.0
+            picked_search = [search_lines[int(i * step)] for i in range(40)]
+        else:
+            picked_search = search_lines
         search_block = (
             "Matching lines from the saved meeting record (search results; may be incomplete):\n"
-            + "\n".join(search_lines[-25:]) + "\n\n"
+            + "\n".join(picked_search) + "\n\n"
         )
     user_prompt = (
         f"{context_header}\n\n"
@@ -662,34 +681,17 @@ def answer_meeting_question(
     return answer_question(question=question, conversation_history=conversation_history, participants=current_participants, search_lines=search_lines)
 
 
-def generate_meeting_mom(transcript_lines: List[str], participants: Optional[List[str]] = None) -> str:
-    """Generates concise Minutes of Meeting (Summary, Key Decisions, Action Items) at meeting end."""
-    useful = [l for l in (transcript_lines or []) if l and _useful_transcript_line(l.split(": ", 1)[-1])]
-    if len(useful) < 3:
-        return ""
-    # Cap to ~120 representative lines (first 25 + last 95) so prompt stays fast & within limits
-    if len(useful) > 120:
-        sample = useful[:25] + ["..."] + useful[-95:]
-    else:
-        sample = useful
-    p_line = f"Participants: {', '.join(sorted(set(participants)))}\n" if participants else ""
-    mom_sys = (
-        "You are a concise meeting secretary. Produce clear English Minutes of Meeting strictly from the transcript. "
-        "Use exactly three short sections:\n"
-        "Summary:\n- ...\nKey Decisions:\n- ...\nAction Items:\n- Owner: Task\n"
-        "Write '- None recorded' if a section has nothing explicit. Do not invent facts."
-    )
-    mom_prompt = f"{p_line}Transcript:\n" + "\n".join(sample) + "\n\nMinutes of Meeting:"
-
+def _call_mom_llm(sys_prompt: str, user_prompt: str, max_tokens: int = 650) -> str:
+    """Runs Gemini (with Groq fallback) for MOM generation or chunk summarization."""
     gemini = _get_gemini_client()
     if gemini and time.time() >= _gemini_qa_cooldown_until:
         try:
             from concurrent.futures import ThreadPoolExecutor
             from google.genai import types
             cfg = types.GenerateContentConfig(
-                system_instruction=mom_sys,
+                system_instruction=sys_prompt,
                 temperature=0.2,
-                max_output_tokens=500,
+                max_output_tokens=max_tokens,
                 thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
@@ -698,9 +700,9 @@ def generate_meeting_mom(transcript_lines: List[str], participants: Optional[Lis
                 resp = ex.submit(
                     gemini.models.generate_content,
                     model=GEMINI_QA_MODEL,
-                    contents=mom_prompt,
+                    contents=user_prompt,
                     config=cfg,
-                ).result(timeout=8.0)
+                ).result(timeout=10.0)
             finally:
                 ex.shutdown(wait=False)
             if resp and resp.text and resp.text.strip():
@@ -708,5 +710,46 @@ def generate_meeting_mom(transcript_lines: List[str], participants: Optional[Lis
         except Exception as e:
             logger.warning(f"[MOM] Gemini MOM error, trying Groq: {e}")
 
-    groq_ans = _query_groq(mom_prompt, system_prompt=mom_sys)
+    groq_ans = _query_groq(user_prompt, system_prompt=sys_prompt)
     return groq_ans.strip() if groq_ans else ""
+
+
+def generate_meeting_mom(transcript_lines: List[str], participants: Optional[List[str]] = None) -> str:
+    """Generates concise Minutes of Meeting (Summary, Key Decisions, Action Items) covering 100% of the transcript."""
+    useful = [l for l in (transcript_lines or []) if l and _useful_transcript_line(l.split(": ", 1)[-1])]
+    if len(useful) < 3:
+        return ""
+    p_line = f"Participants: {', '.join(sorted(set(participants)))}\n" if participants else ""
+    mom_sys = (
+        "You are a concise meeting secretary. Produce clear English Minutes of Meeting strictly from the transcript. "
+        "Cover every major topic discussed (start, middle, and end). Use exactly three short sections:\n"
+        "Summary:\n- ...\nKey Decisions:\n- ...\nAction Items:\n- Owner: Task\n"
+        "Write '- None recorded' if a section has nothing explicit. Do not invent facts."
+    )
+
+    if len(useful) <= 300:
+        mom_prompt = f"{p_line}Transcript:\n" + "\n".join(useful) + "\n\nMinutes of Meeting:"
+        return _call_mom_llm(mom_sys, mom_prompt, max_tokens=650)
+
+    # Map-Reduce for long (>300 lines) meetings so 0% of middle topics are dropped without hitting token limits
+    from concurrent.futures import ThreadPoolExecutor
+    chunks = [useful[i:i + 200] for i in range(0, len(useful), 200)]
+    map_sys = (
+        "Extract all key discussion topics, decisions, and action items (with speaker names) "
+        "from this meeting segment as concise bullet points. Do not invent facts."
+    )
+
+    def _summarize_chunk(idx_chunk):
+        idx, ch = idx_chunk
+        prompt = f"{p_line}Segment {idx + 1}/{len(chunks)}:\n" + "\n".join(ch) + "\n\nSegment Notes:"
+        return _call_mom_llm(map_sys, prompt, max_tokens=400)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+        part_notes = [res for res in ex.map(_summarize_chunk, enumerate(chunks)) if res]
+
+    if not part_notes:
+        fallback_sample = useful[:30] + ["..."] + useful[-120:]
+        return _call_mom_llm(mom_sys, f"{p_line}Transcript:\n" + "\n".join(fallback_sample) + "\n\nMinutes of Meeting:", max_tokens=650)
+
+    merge_prompt = f"{p_line}Combined Meeting Segment Notes:\n" + "\n\n".join(part_notes) + "\n\nMinutes of Meeting:"
+    return _call_mom_llm(mom_sys, merge_prompt, max_tokens=700)

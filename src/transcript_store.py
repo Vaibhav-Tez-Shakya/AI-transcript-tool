@@ -93,10 +93,32 @@ def search_context(terms, max_matches=20, window=2, meeting_id=None):
             hits = [r[0] for r in conn.execute(
                 "SELECT rowid FROM segments_fts WHERE segments_fts MATCH ? ORDER BY rank LIMIT ?",
                 (match, max_matches)).fetchall()]
-        if not hits:
+
+        # Speaker-aware lookup: also match lines spoken BY named participants in the query (e.g. "Jagriti", "Yash")
+        spk_hits = []
+        for w in words:
+            pat = f"%{w.lower()}%"
+            if meeting_id is not None:
+                rows_s = conn.execute(
+                    "SELECT id FROM segments WHERE meeting_id = ? AND LOWER(speaker) LIKE ? ORDER BY id",
+                    (meeting_id, pat),
+                ).fetchall()
+            else:
+                rows_s = conn.execute(
+                    "SELECT id FROM segments WHERE LOWER(speaker) LIKE ? ORDER BY id",
+                    (pat,),
+                ).fetchall()
+            if rows_s:
+                if len(rows_s) > max_matches:
+                    step = len(rows_s) / float(max_matches)
+                    rows_s = [rows_s[int(i * step)] for i in range(max_matches)]
+                spk_hits.extend(r[0] for r in rows_s)
+
+        combined_hits = list(dict.fromkeys(hits + spk_hits))
+        if not combined_hits:
             return []
         ids = set()
-        for h in hits:
+        for h in combined_hits:
             ids.update(range(h - window, h + window + 1))
         placeholders = ",".join("?" * len(ids))
         if meeting_id is not None:
