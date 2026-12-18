@@ -1,0 +1,11 @@
+anthropic
+av
+edge-tts
+fastapi
+google-genai
+groq
+httpx
+numpy
+playwright
+python-dotenv
+uvicorn[standard]

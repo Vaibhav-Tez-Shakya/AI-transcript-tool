@@ -615,8 +615,12 @@ def answer_question(
         if claude_ans:
             return claude_ans
 
-    # 2. Non-AskCruz (and Claude fallback): Gemini first for best Hinglish/instruction quality,
-    # with a 60s cooldown on 429 so we skip straight to Groq when quota is hit.
+    # 2. Live In-Meeting Q&A: Groq primary (~0.5s) so spoken replies stay under 5s
+    groq_ans = _query_groq(user_prompt, system_prompt=GROQ_SYSTEM_PROMPT)
+    if groq_ans:
+        return groq_ans
+
+    # 3. Gemini fallback if Groq is unavailable or rate-limited
     gemini = _get_gemini_client()
     if gemini and time.time() >= _gemini_qa_cooldown_until:
         t_gem = time.perf_counter()
@@ -656,11 +660,6 @@ def answer_question(
                 logger.warning("Gemini Q&A 429/503/504 hit; cooling down 60s and falling back to Groq.")
             else:
                 logger.warning(f"Gemini Q&A error: {e}")
-
-    # 3. Groq fallback (fastest option when Gemini is unavailable or rate-limited)
-    groq_ans = _query_groq(user_prompt, system_prompt=GROQ_SYSTEM_PROMPT)
-    if groq_ans:
-        return groq_ans
 
     full_prompt = f"{SYSTEM_PROMPT}\n\n{user_prompt}"
     ollama_ans = _query_ollama(full_prompt, timeout=20.0)

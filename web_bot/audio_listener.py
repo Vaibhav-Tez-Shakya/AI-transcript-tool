@@ -19,7 +19,10 @@ import urllib.request
 import threading
 from collections import deque
 import numpy as np
-import pyaudiowpatch as pyaudio
+try:
+    import pyaudiowpatch as pyaudio
+except ImportError:
+    pyaudio = None
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -192,6 +195,15 @@ class DualAudioListener:
         return None
 
     def _open_streams(self):
+        if pyaudio is None:
+            self._pyaudio_instance = None
+            self._mic_stream = None
+            if self.use_browser_audio:
+                logger.info("Remote audio mode: In-Browser WebRTC capture active (PyAudio not required).")
+            else:
+                logger.warning("pyaudiowpatch is not installed; OS mic/loopback streams unavailable.")
+            return
+
         self._pyaudio_instance = pyaudio.PyAudio()
 
         # ROOM_MIC=on (default) reads the laptop mic: the operator's own voice and people in the room.

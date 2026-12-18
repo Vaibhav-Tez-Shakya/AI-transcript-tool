@@ -134,6 +134,12 @@ class ZoomStandaloneBot:
             self.action_queue.put(item)
         self.action_queue.put(("STOP_AUDIO", None))
 
+    def send_chat_message(self, text: str):
+        """Queues a non-blocking Zoom Meeting Chat status message."""
+        if not text or not self.is_running:
+            return
+        self.action_queue.put(("SEND_CHAT", text))
+
     def get_known_participants(self) -> List[str]:
         return list(self.known_participants)
 
@@ -577,6 +583,70 @@ class ZoomStandaloneBot:
             return clicked or "idle"
         except Exception:
             return "idle"
+
+    def _send_zoom_chat_ui(self, message: str) -> bool:
+        """Sends a short status message into the Zoom Web Client Chat panel."""
+        if not message or not self.page or self.page.is_closed():
+            return False
+        try:
+            def _find_and_send() -> bool:
+                targets = [self.page]
+                try:
+                    for fr in self.page.frames:
+                        if fr not in targets:
+                            targets.append(fr)
+                except Exception:
+                    pass
+                for tgt in targets:
+                    try:
+                        loc = tgt.locator(
+                            'div.chat-box__chat-textarea [contenteditable="true"], '
+                            'textarea[placeholder*="message" i], '
+                            '[contenteditable="true"][aria-label*="chat" i], '
+                            '[contenteditable="true"][data-placeholder*="message" i], '
+                            '[role="textbox"][aria-label*="message" i]'
+                        ).first
+                        if loc.count() > 0 and loc.is_visible():
+                            loc.click(timeout=800)
+                            loc.fill(message, timeout=800)
+                            loc.press("Enter", timeout=800)
+                            return True
+                    except Exception:
+                        pass
+                return False
+
+            if _find_and_send():
+                logger.info(f"[ZoomChat] Sent status: '{message}'")
+                return True
+
+            # Chat panel might be closed: click the Zoom toolbar Chat button and retry
+            open_chat_js = """() => {
+                for (const b of document.querySelectorAll("button, [role='button']")) {
+                    const t = (b.innerText || "").trim().toLowerCase();
+                    const l = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+                    if (t === "chat" || l === "chat" || l.includes("open the chat") || l.includes("chat panel")) {
+                        b.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+            opened = False
+            for tgt in [self.page] + list(self.page.frames):
+                try:
+                    if tgt.evaluate(open_chat_js):
+                        opened = True
+                        break
+                except Exception:
+                    pass
+            if opened:
+                time.sleep(0.3)
+                if _find_and_send():
+                    logger.info(f"[ZoomChat] Opened panel & sent status: '{message}'")
+                    return True
+        except Exception as e:
+            logger.debug(f"[ZoomChat] Could not send chat status: {e}")
+        return False
 
     def _leave_zoom_ui(self):
         """Clicks Zoom UI 'Leave' -> 'Leave Meeting' so the bot exits immediately instead of lingering as a ghost."""
@@ -1222,18 +1292,22 @@ class ZoomStandaloneBot:
                                     b64_pcm, srate = data
                                     res = self.page.evaluate("([b, s]) => window.playPcmIntoZoom(b, s)", [b64_pcm, srate])
                                     logger.info(f"[AudioBroadcast] Injected into Zoom WebRTC -> {res}")
+                                elif action == "SEND_CHAT":
+                                    if self.is_running and self.page and not self.page.is_closed():
+                                        self._send_zoom_chat_ui(str(data or ""))
                             except queue.Empty:
                                 continue
                             except Exception as e:
                                 logger.error(f"Action loop error: {e}")
+
+                        if intentional_exit or not self.is_running:
+                            self._leave_zoom_ui()
 
                 except Exception as e:
                     logger.error(f"Browser runtime error: {e}")
                     if self.is_running and not intentional_exit:
                         need_rejoin = True
                 finally:
-                    if intentional_exit or not self.is_running:
-                        self._leave_zoom_ui()
                     self.is_connected = False
                     if self.browser:
                         try:
@@ -1295,7 +1369,7 @@ BARE_GREETINGS = {
     "hey cruz scribe", "hello cruz scribe", "ok cruz scribe", "kruz", "kruzkaya",
     "hey cruzkaya", "hey kruz", "hello kruz", "cruise", "cruise scribe", "hello cruise", "hey cruise", "cruisecrate", "alloscribe", "scribe", "hey scribe",
     "hello cruisecribe", "cruisecribe", "hello crews", "hi groose", "groose", "hello cruz ferbolo", "hello cruz bono ferre",
-    "hello chris scribe", "chris scribe", "hello cruise cry", "cruise cry", "anti gravity", "antigravity"
+    "hello chris scribe", "chris scribe", "hello cruise cry", "cruise cry", "cruise grip", "cruz grip", "a cruz", "anti gravity", "antigravity"
 }
 
 def _classify_turn(text: str) -> tuple[str, float]:
@@ -1398,7 +1472,7 @@ def _has_substantive_query(text: str) -> bool:
     clean = re.sub(r"[^\w\s]", " ", text.lower()).strip()
     wakes = (
         "cruz scribe", "hey cruz", "ok cruz", "hello cruz", "hi cruz",
-        "cruz", "kruz", "krooz", "cruise scribe", "cruise", "crew scribe"
+        "cruz", "kruz", "krooz", "cruise scribe", "cruise", "crew scribe", "cruise grip", "cruz grip"
     )
     for w in wakes:
         clean = re.sub(r"\b" + re.escape(w) + r"\b", " ", clean)
@@ -1431,10 +1505,11 @@ def _has_substantive_query(text: str) -> bool:
     if len(words) < 2:
         return False
 
-    # Discard non-substantive fragments that are merely generic interrogatives or trailing verbs (e.g. "what ran", "what was")
+    # Discard non-substantive fragments that are merely generic interrogatives or trailing verbs (e.g. "what ran", "what have", "what was")
     generic_question_fragments = {
         "what", "who", "why", "how", "when", "where", "which", "is", "was", "are", "were",
-        "did", "do", "does", "ran", "kya", "kaun", "tha", "thi", "hai", "just"
+        "did", "do", "does", "have", "has", "had", "will", "would", "can", "could", "should", "been",
+        "ran", "kya", "kaun", "tha", "thi", "hai", "just"
     }
     substantive_tokens = [w for w in words if w not in generic_question_fragments and len(w) >= 3]
     if not substantive_tokens:
@@ -1521,7 +1596,7 @@ def _is_explicit_bot_query(text: str, onset_epoch=None, cooldown_until=0.0, *arg
 
     strong_wakes = {"cruz", "crooz", "krooz", "kruz", "kruze", "crus", "cruez", "krus", "antigravity", "kruzkaya", "cruzkaya"}
     soft_wakes = {"cruise", "cruze", "cruse", "crewz", "crews", "croos", "scrybe", "chris"}
-    compound_wakes = {"cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "kruzescribe", "croozscribe", "chrisscribe", "cruisecry", "antigravity", "kruzkaya", "cruzkaya"}
+    compound_wakes = {"cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "kruzescribe", "croozscribe", "chrisscribe", "cruisecry", "cruisegrip", "cruzgrip", "antigravity", "kruzkaya", "cruzkaya"}
     address_or_query = {
         "hey", "hi", "hello", "ok", "okay", "yo", "what", "who", "how", "why",
         "when", "where", "which", "summarize", "summary", "recap", "repeat",
@@ -1529,7 +1604,7 @@ def _is_explicit_bot_query(text: str, onset_epoch=None, cooldown_until=0.0, *arg
     }
 
     has_compound = any(w in compound_wakes for w in words) or any(
-        p in clean for p in ("cruz scribe", "cruise scribe", "crew scribe", "cross scribe", "cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "chris scribe", "cruise cry", "anti gravity", "antigravity")
+        p in clean for p in ("cruz scribe", "cruise scribe", "crew scribe", "cross scribe", "cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "chris scribe", "cruise cry", "cruise grip", "cruz grip", "anti gravity", "antigravity")
     )
     has_strong = any(w in strong_wakes for w in words)
     has_soft = any(w in soft_wakes for w in words) and (
@@ -1564,7 +1639,7 @@ def _is_explicit_bot_query(text: str, onset_epoch=None, cooldown_until=0.0, *arg
     lead_words = words[:3]
     lead_text = " ".join(lead_words)
     lead_compound = any(w in compound_wakes for w in lead_words) or any(
-        p in lead_text for p in ("cruz scribe", "cruise scribe", "crew scribe", "cross scribe", "cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "chris scribe", "cruise cry", "anti gravity", "antigravity")
+        p in lead_text for p in ("cruz scribe", "cruise scribe", "crew scribe", "cross scribe", "cruisecribe", "crewscribe", "cruzscribe", "crosscribe", "chris scribe", "cruise cry", "cruise grip", "cruz grip", "anti gravity", "antigravity")
     )
     lead_strong = any(w in strong_wakes for w in lead_words)
     lead_soft = any(w in soft_wakes for w in lead_words) and (
@@ -1672,9 +1747,11 @@ def main():
         clean_in = _normalize_echo_str(incoming_text)
         if len(clean_in) < 6:
             return False
+        in_words = set(clean_in.split())
+        is_user_question = bool(re.match(r"^(?:who|what|where|when|why|how|tell|name|list|describe|cruz|hey)\b", clean_in))
         now = time.time()
         for spoken_text, spoken_epoch in list(recent_bot_utterances):
-            if now - spoken_epoch > 40.0:
+            if now - spoken_epoch > 12.0:
                 continue
             clean_spoken = _normalize_echo_str(spoken_text)
             if not clean_spoken:
@@ -1682,9 +1759,11 @@ def main():
             # Substring containment check for substantial phrases
             if (len(clean_in) >= 10 and clean_in in clean_spoken) or (len(clean_spoken) >= 10 and clean_spoken in clean_in):
                 return True
-            # High-fidelity fuzzy match
+            spoken_words = set(clean_spoken.split())
+            word_overlap = len(in_words & spoken_words) / max(len(in_words), 1)
             ratio = difflib.SequenceMatcher(None, clean_in, clean_spoken).ratio()
-            if ratio >= 0.72:
+            min_ratio = 0.90 if is_user_question else 0.86
+            if ratio >= min_ratio and word_overlap >= 0.65:
                 return True
         return False
 
@@ -1739,6 +1818,17 @@ def main():
     recent_answered_queries = deque(maxlen=25)
     last_full_question = [""]
     last_queued_query = ["", 0.0]
+
+    last_chat_status = ["", 0.0]
+
+    def notify_chat_status(msg: str, min_gap: float = 2.0):
+        now_c = time.time()
+        if msg == last_chat_status[0] and (now_c - last_chat_status[1]) < min_gap:
+            return
+        last_chat_status[0] = msg
+        last_chat_status[1] = now_c
+        if bot_ref[0]:
+            bot_ref[0].send_chat_message(msg)
 
     def _qa_worker():
         while True:
@@ -1875,6 +1965,7 @@ def main():
                         logger.info(f"[QA Engine] Bare greeting from {turn_speaker} ('{final_query}'). Listening for the next question for 12 seconds.")
                         wake_active_until[0] = time.time() + 12.0
                         wake_speaker[0] = turn_speaker
+                        notify_chat_status("Cruz Scribe: Listening...")
                     else:
                         logger.info(f"[QA Engine] Name heard with words that are not a question, ignored (silent): '{final_query}'")
                     continue
@@ -1887,11 +1978,12 @@ def main():
                 # Guard against preambles & incomplete half-sentences (e.g. "Hey Cruz can you please", "Oh nice, can you please tell us")
                 if not _has_substantive_query(final_query):
                     logger.info(f"[QA Engine] Query from {turn_speaker} is only a preamble or half-sentence ('{final_query}'). Keeping listening window open without barge-in.")
-                    wake_active_until[0] = time.time() + 6.0
+                    wake_active_until[0] = time.time() + 10.0
                     wake_speaker[0] = turn_speaker
                     # Hold the half-question so the same speaker's next words can complete it.
                     pending_preamble[0] = True
                     pending_text[0] = final_query
+                    notify_chat_status("Cruz Scribe: Listening...")
                     continue
 
                 # Check reply cooldown (only suppress utterances spoken right around/after the previous reply ended, never pre-queued questions)
@@ -1909,29 +2001,30 @@ def main():
                     norm_q = re.sub(r"\b" + re.escape(w) + r"\b", " ", norm_q)
                 norm_q = re.sub(r"\s+", " ", norm_q).strip()
 
+                def _query_intent_tokens(q_str: str) -> frozenset:
+                    tokens = set(re.findall(r"\b(?:number|count|many|kitne|name|names|who|kaun|list|what|why|when|where|how|summary|summarize|decision|decisions|action)\b", q_str))
+                    return frozenset(tokens)
+
+                curr_intent = _query_intent_tokens(norm_q)
                 now_epoch = time.time()
                 is_duplicate = False
                 if not is_detail_followup:
                     for prev_q, prev_ans, prev_time in list(recent_answered_queries):
-                        if now_epoch - prev_time > 30.0:
+                        if now_epoch - prev_time > 10.0:
+                            continue
+                        if curr_intent != _query_intent_tokens(prev_q):
                             continue
                         ratio = difflib.SequenceMatcher(None, norm_q, prev_q).ratio()
-                        if (norm_q == prev_q) or (len(norm_q) >= 8 and (norm_q in prev_q or prev_q in norm_q)) or (ratio >= 0.82):
+                        if (norm_q == prev_q) or (len(norm_q) >= 8 and (norm_q in prev_q or prev_q in norm_q)) or (ratio >= 0.85):
                             delta = now_epoch - prev_time
-                            if delta < 12.0:
-                                logger.info(f"[QA Deduplicator] Suppressed duplicate query from {turn_speaker} ({delta:.1f}s ago): '{final_query}'")
-                                is_duplicate = True
-                                break
-                            elif delta < 30.0 and prev_ans:
-                                logger.info(f"[QA Deduplicator] Re-using cached answer for re-prompted query from {turn_speaker} ({delta:.1f}s ago): '{final_query}'")
-                                speak_and_broadcast(prev_ans, source_speaker=turn_speaker)
-                                last_bot_reply_end[0] = time.time()
-                                is_duplicate = True
-                                break
+                            logger.info(f"[QA Deduplicator] Suppressed duplicate query from {turn_speaker} ({delta:.1f}s ago): '{final_query}'")
+                            is_duplicate = True
+                            break
                 if is_duplicate:
                     continue
 
                 logger.info(f"[QA Engine] Processing stitched query from {turn_speaker}: '{final_query}'")
+                notify_chat_status("Cruz Scribe: Noted, checking...")
                 try:
                     active_roster = list(bot_ref[0].known_participants) if (bot_ref[0] and hasattr(bot_ref[0], 'known_participants') and bot_ref[0].known_participants) else []
                     if HOST_MIC_NAME and HOST_MIC_NAME not in active_roster:
@@ -2030,8 +2123,8 @@ def main():
                         last_bot_reply_end[0] = time.time()
                         recent_answered_queries.append((norm_q, answer, time.time()))
                         last_full_question[0] = final_query
-                        # Follow-up window: 8 seconds, and only the same person who asked can continue it without repeating 'Cruz'.
-                        wake_active_until[0] = time.time() + 8.0
+                        # Follow-up window: 10 seconds, and only the same person who asked can continue it without repeating 'Cruz'.
+                        wake_active_until[0] = time.time() + 10.0
                         wake_speaker[0] = turn_speaker
                 except Exception as e:
                     logger.error(f"[QA Engine] Error answering question: {e}")
@@ -2087,12 +2180,9 @@ def main():
         spk = record["speaker"]
         now_t = time.time()
 
-        # Host-only voice command to gracefully leave the meeting
-        host_aliases = {"Room Mic", "Default Microphone", "Microphone"}
-        if HOST_MIC_NAME:
-            host_aliases.add(HOST_MIC_NAME)
-        if spk in host_aliases and re.search(r"\b(?:cruz|cruz\s+scribe)\b.*\b(?:leave|exit|disconnect|end)\s+(?:the\s+)?meeting\b", text, re.IGNORECASE):
-            logger.info(f"[Voice Leave] Host {spk} requested graceful disconnect: '{text}'")
+        # Explicit voice command from any meeting participant to gracefully leave the meeting
+        if re.search(r"\b(?:cruz|cruz\s+scribe)\b.*\b(?:leave|exit|disconnect|end)\s+(?:the\s+)?meeting\b", text, re.IGNORECASE):
+            logger.info(f"[Voice Leave] {spk} requested graceful disconnect: '{text}'")
             stop_playback_event.set()
             if bot_ref[0]:
                 bot_ref[0].stop_pcm_in_meeting()
@@ -2131,16 +2221,22 @@ def main():
         cont_words = re.findall(r"[a-zA-Z]+", text.lower())
         has_cont_qword = any(w in {"what", "who", "why", "how", "when", "where", "which", "kya", "kaun", "kaise", "kab", "kahan", "kyun", "kyu", "detail", "explain", "batao", "elaborate"} for w in cont_words)
         is_audio_check_remark = any(w in {"aavaj", "awaz", "sunai", "sunaee"} for w in cont_words)
+        is_peer_chatter = (
+            not pending_preamble[0]
+            and any(w in {"mujhe", "aap", "tum", "sir", "bhai", "yaar"} for w in cont_words)
+            and not any(w in {"detail", "explain", "more", "repeat", "summarize", "summary", "participants", "names"} for w in cont_words)
+        )
         is_continuation = (now_t < wake_active_until[0] and same_wake_spk
                            and _has_question_or_command_intent(text)
                            and not is_audio_check_remark
+                           and not is_peer_chatter
                            and (len(cont_words) >= 3 or (len(cont_words) >= 2 and has_cont_qword))
                            and not any(bad in text.lower().split() for bad in ("idiot", "stupid", "pagal", "crazy")))
         queued_text = text
-        # Completing a held half-question: always stitch pending_text for the same speaker (even if the
-        # completing chunk also has a question word), unless it's a fresh explicit wake.
+        # Completing a held half-question: stitch pending_text for the same speaker (or any speaker with >= 2 words
+        # if Zoom's active-speaker indicator switched mid-question), unless it's a fresh explicit wake.
         if (not is_explicit and pending_preamble[0] and now_t < wake_active_until[0]
-                and same_wake_spk and len(text.strip().split()) >= 1):
+                and (same_wake_spk or len(text.strip().split()) >= 2) and len(text.strip().split()) >= 1):
             is_continuation = True
             queued_text = f"{pending_text[0]} {text}".strip()
             pending_preamble[0] = False

@@ -1,0 +1,10 @@
+.venv/
+.git/
+__pycache__/
+*.pyc
+config/.env
+config/askcruz_tools_cache.json
+data/
+debug.log
+nonexistent_tok.bin
+*.db

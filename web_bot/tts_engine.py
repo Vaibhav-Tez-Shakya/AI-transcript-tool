@@ -8,11 +8,17 @@ import os
 import io
 import re
 import av
+import json
 import asyncio
 import logging
 import threading
+import urllib.request
+import urllib.error
 import numpy as np
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except (ImportError, OSError):
+    sd = None
 import edge_tts
 
 logger = logging.getLogger("CruzVoice")
@@ -60,27 +66,122 @@ def clean_speech_text(text: str) -> str:
 
 
 class VoiceEngine:
-    def __init__(self, voice: str = "en-US-JennyNeural", rate: str = "+0%", sample_rate: int = 44100, pitch: str = "+0Hz"):
+    def __init__(self, voice: str = "en-IN-NeerjaExpressiveNeural", rate: str = "+0%", sample_rate: int = 44100, pitch: str = "+0Hz"):
         self.voice = voice
         self.rate = rate
         self.pitch = pitch
         self.sample_rate = int(sample_rate)
         self._play_lock = threading.Lock()
-        logger.info(f"High-Definition Neural Voice Initialized ({self.voice}, speed={self.rate}, pitch={self.pitch}, {self.sample_rate}Hz).")
+        self._cartesia_voice_id = os.getenv("CARTESIA_VOICE_ID", "").strip()
+        engine_label = "Cartesia Sonic + Edge-TTS fallback" if os.getenv("CARTESIA_API_KEY", "").strip() else self.voice
+        logger.info(f"High-Definition Neural Voice Initialized ({engine_label}, speed={self.rate}, pitch={self.pitch}, {self.sample_rate}Hz).")
+
+    def _finalize_pcm(self, raw_pcm: bytes) -> bytes:
+        """Applies 5ms boundary fade and gentle peak normalization to 16-bit mono PCM."""
+        if not raw_pcm:
+            return b""
+        pcm_arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32)
+        fade = min(220, len(pcm_arr) // 10)
+        if fade > 0:
+            pcm_arr[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            pcm_arr[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        peak = float(np.max(np.abs(pcm_arr))) if pcm_arr.size else 0.0
+        if peak > 1000.0:
+            pcm_arr = pcm_arr * (24000.0 / peak)
+        return np.clip(pcm_arr, -32767, 32767).astype(np.int16).tobytes()
+
+    def _resolve_cartesia_voice_id(self, api_key: str) -> str:
+        """Returns CARTESIA_VOICE_ID from env or auto-selects an Indian/English voice from Cartesia."""
+        env_vid = os.getenv("CARTESIA_VOICE_ID", "").strip()
+        if env_vid:
+            self._cartesia_voice_id = env_vid
+            return env_vid
+        if self._cartesia_voice_id:
+            return self._cartesia_voice_id
+        try:
+            req = urllib.request.Request(
+                "https://api.cartesia.ai/voices",
+                headers={
+                    "X-API-Key": api_key,
+                    "Cartesia-Version": "2025-04-16",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                voices = json.loads(resp.read().decode("utf-8"))
+            if isinstance(voices, dict):
+                voices = voices.get("data", [])
+            # Prefer an Indian English voice if available, otherwise any English voice
+            for v in voices or []:
+                name_desc = f"{v.get('name', '')} {v.get('description', '')}".lower()
+                if "indian" in name_desc or "india" in name_desc:
+                    self._cartesia_voice_id = v.get("id", "")
+                    if self._cartesia_voice_id:
+                        logger.info(f"[Cartesia] Auto-selected Indian voice: {v.get('name')} ({self._cartesia_voice_id})")
+                        return self._cartesia_voice_id
+            for v in voices or []:
+                if (v.get("language") or "").lower().startswith("en") and v.get("id"):
+                    self._cartesia_voice_id = v["id"]
+                    logger.info(f"[Cartesia] Auto-selected English voice: {v.get('name')} ({self._cartesia_voice_id})")
+                    return self._cartesia_voice_id
+        except Exception as e:
+            logger.debug(f"[Cartesia] Voice auto-discovery skipped: {e}")
+        return ""
+
+    def _synthesize_cartesia_pcm(self, clean_text: str) -> bytes:
+        """Synthesizes 44.1kHz 16-bit mono PCM via Cartesia Sonic REST API."""
+        api_key = os.getenv("CARTESIA_API_KEY", "").strip()
+        if not api_key:
+            return b""
+        voice_id = self._resolve_cartesia_voice_id(api_key)
+        if not voice_id:
+            return b""
+        model_id = os.getenv("CARTESIA_MODEL_ID", "sonic-2").strip() or "sonic-2"
+        payload = {
+            "model_id": model_id,
+            "transcript": clean_text,
+            "voice": {"mode": "id", "id": voice_id},
+            "language": "en",
+            "output_format": {
+                "container": "raw",
+                "encoding": "pcm_s16le",
+                "sample_rate": self.sample_rate,
+            },
+        }
+        try:
+            req = urllib.request.Request(
+                "https://api.cartesia.ai/tts/bytes",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "X-API-Key": api_key,
+                    "Cartesia-Version": "2025-04-16",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                raw_pcm = resp.read()
+            if raw_pcm:
+                return self._finalize_pcm(raw_pcm)
+        except Exception as e:
+            logger.warning(f"[Cartesia] TTS error, falling back to Edge-TTS: {e}")
+        return b""
 
     def speak_text_to_pcm(self, text: str) -> bytes:
         """Generates raw 44.1kHz 16-bit mono PCM bytes safely from any thread with natural speech normalization."""
         clean_text = clean_speech_text(text)
         if not clean_text:
             return b""
+        cartesia_pcm = self._synthesize_cartesia_pcm(clean_text)
+        if cartesia_pcm:
+            return cartesia_pcm
         result_holder = [b"", None]
 
         def _worker():
             try:
                 async def _gen():
-                    # Retry primary voice once before switching to another neural voice to keep voice consistent
-                    voices_to_try = [self.voice, self.voice]
-                    for fallback in ["en-US-AvaMultilingualNeural", "en-US-AriaNeural", "en-US-JennyNeural"]:
+                    voices_to_try = [self.voice]
+                    for fallback in ["en-IN-NeerjaNeural", "en-US-AvaMultilingualNeural", "en-US-JennyNeural"]:
                         if fallback != self.voice and fallback not in voices_to_try:
                             voices_to_try.append(fallback)
 
@@ -133,17 +234,7 @@ class VoiceEngine:
             raw_pcm = b"".join(chunks)
             if not raw_pcm:
                 return self._synthesize_local_fallback(clean_text)
-            pcm_arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32)
-            # Smooth 5ms boundary fade to eliminate audio pops without affecting voice tone
-            fade = min(220, len(pcm_arr) // 10)
-            if fade > 0:
-                pcm_arr[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
-                pcm_arr[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
-            # Gentle peak normalization preserving full dynamic range and natural human timbre
-            peak = float(np.max(np.abs(pcm_arr))) if pcm_arr.size else 0.0
-            if peak > 1000.0:
-                pcm_arr = pcm_arr * (24000.0 / peak)
-            return np.clip(pcm_arr, -32767, 32767).astype(np.int16).tobytes()
+            return self._finalize_pcm(raw_pcm)
         except Exception as e:
             logger.warning(f"PCM decode error: {e}, falling back to local SAPI.")
             return self._synthesize_local_fallback(clean_text)
